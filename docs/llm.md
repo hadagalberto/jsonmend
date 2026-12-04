@@ -8,7 +8,7 @@ Import `createToolCallAccumulator(provider, options?)` from `jsonmend/llm`. Crea
 | `openai-responses` | `response.function_call_arguments.delta`                                             | Item `id` from `item_id`, with output `index`, function `callId`, and `name` when supplied |
 | `anthropic`        | `content_block_delta` with `delta.type: 'input_json_delta'` and `delta.partial_json` | Content block `index`, with `id` and `name` from `content_block_start`                     |
 
-[Chat Completions API reference](https://developers.openai.com/api/reference/resources/chat) · [Responses streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events) · [Anthropic Messages streaming](https://platform.claude.com/docs/en/build-with-claude/streaming#input-json-delta)
+[Chat Completions streaming chunks](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events) · [Responses streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events) · [Anthropic Messages streaming](https://platform.claude.com/docs/en/build-with-claude/streaming#input-json-delta)
 
 `write(event)` returns the latest [partial snapshot](strict-json.md#events) per argument fragment that advanced the parser to a grammar boundary. A fragment inside an open string or number can leave the snapshot unchanged. Empty fragments and unrelated events produce no update. Responses final argument copies are used as a fallback for calls without argument text. Anthropic starts tool blocks with an empty input object. A stopped block with no argument text resolves to that empty object.
 

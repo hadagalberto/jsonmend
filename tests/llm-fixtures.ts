@@ -1,5 +1,5 @@
 // Hand-written synthetic chunks using the relevant fields from the official references.
-// https://developers.openai.com/api/reference/resources/chat
+// https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events
 // https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat#streaming
 export const chatChunks = [
   { choices: [{ index: 0, delta: { role: 'assistant', content: null } }] },
