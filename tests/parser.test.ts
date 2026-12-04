@@ -6,6 +6,7 @@ import type {
   ParserEvent,
   ParserOptions,
   PartialSnapshot,
+  PatchOperation,
 } from '../src/index.js';
 
 const encoder = new TextEncoder();
@@ -569,5 +570,65 @@ it('matches an independent tree event walk with one or arbitrarily many chunks',
       },
     ),
     { numRuns: 150 },
+  );
+});
+
+// RFC 6902 §4.1 (add) and §4.3 (replace) applied in order by an independent,
+// mutating applier that inserts operation values by reference, as common
+// JSON Patch libraries do. RFC 6901 §4 defines pointer evaluation.
+// https://www.rfc-editor.org/rfc/rfc6902#section-4.1
+// https://www.rfc-editor.org/rfc/rfc6901#section-4
+function applyPatch(document: unknown, operation: PatchOperation): unknown {
+  if (operation.path === '') return operation.value;
+  const tokens = operation.path
+    .slice(1)
+    .split('/')
+    .map((token) => token.replaceAll('~1', '/').replaceAll('~0', '~'));
+  const last = tokens.pop() as string;
+  let target = document as Record<string, unknown> | unknown[];
+  for (const token of tokens)
+    target = (target as Record<string, unknown>)[token] as typeof target;
+  if (Array.isArray(target)) {
+    const index = Number(last);
+    if (operation.op === 'add') target.splice(index, 0, operation.value);
+    else target[index] = operation.value;
+  } else {
+    if (operation.op === 'replace' && !Object.hasOwn(target, last))
+      throw new Error('replace target does not exist');
+    Object.defineProperty(target, last, {
+      value: operation.value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return document;
+}
+
+it('emits patch operations that an RFC 6902 applier can replay into the final value', () => {
+  // Duplicate members exercise replace. JSON.parse supplies the final value.
+  const duplicate = fc
+    .tuple(fc.json(), fc.json())
+    .map(([first, second]) => '{"k":' + first + ',"k":' + second + '}');
+  fc.assert(
+    fc.property(
+      fc.oneof(fc.json(), duplicate),
+      fc.array(fc.nat(256), { maxLength: 20 }),
+      (source, cuts) => {
+        let document: unknown;
+        const parser = createParser({
+          partial: 'patch',
+          onEvent(event) {
+            if (event.type === 'partial' && event.mode === 'patch')
+              for (const operation of event.operations)
+                document = applyPatch(document, operation);
+          },
+        });
+        writePartitions(parser, source, cuts);
+        parser.end();
+        expect(document).toStrictEqual(JSON.parse(source));
+      },
+    ),
+    { numRuns: 200 },
   );
 });

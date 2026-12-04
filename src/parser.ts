@@ -99,8 +99,6 @@ const escapes = new Map([
   ['r', '\r'],
   ['t', '\t'],
 ]);
-const emptyArray = Object.freeze([]);
-const emptyObject = Object.freeze({});
 
 function limit(
   option: number | undefined,
@@ -1000,10 +998,16 @@ class JsonParser {
         key: '',
         count: 0,
       });
-      this.partial(path, 'inProgress', path, {
-        op,
-        value: array ? emptyArray : emptyObject,
-      });
+      // Each operation gets its own empty container. Patch consumers commonly
+      // insert operation values by reference and then mutate them.
+      this.partial(
+        path,
+        'inProgress',
+        path,
+        this.partialMode === 'patch'
+          ? { op, value: array ? [] : {} }
+          : undefined,
+      );
       return;
     }
     let kind: Kind | boolean | null;
