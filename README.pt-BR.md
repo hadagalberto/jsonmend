@@ -19,6 +19,10 @@ Ative o modo de reparo com createParser({ mode: 'repair' }) ou jsonmend --repair
 
 Compile um esquema do subconjunto 2020-12 com `jsonmend/schema` para validar cada registro, detectar prefixos que não podem se tornar válidos ou ativar a conversão numérica. A [referência de esquemas](docs/schemas.md) também mostra como usar Standard Schema com Zod. O adaptador também aceita Valibot.
 
-O comando `jsonmend` lê um arquivo ou a entrada padrão. Use `--ndjson` para ler um valor por linha e `--partial` para emitir resultados parciais. A função `extractJson` extrai dados JSON de respostas com texto ou blocos Markdown. Consulte a [referência do parser estrito](docs/strict-json.md) para conhecer os limites, os eventos, os modos de leitura e os códigos de erro.
+Use [`jsonmend/llm`](docs/llm.md) para reunir argumentos de ferramentas e ler resultados parciais em streams do OpenAI Chat Completions, OpenAI Responses e Anthropic Messages.
+
+O comando `jsonmend` lê um arquivo ou a entrada padrão. Use `--schema s.json` para validar os dados com um arquivo de esquema. Use `--ndjson` para ler um valor por linha e `--partial` para emitir resultados parciais. A função `extractJson` extrai dados JSON de respostas com texto ou blocos Markdown. Consulte a [referência do parser estrito](docs/strict-json.md) para conhecer os limites, os eventos, os modos de leitura e os códigos de erro.
+
+Os [benchmarks](docs/benchmarks.md) mostram a taxa de processamento do parser. O CI verifica o limite de 8 KiB em gzip para o módulo principal.
 
 [Read in English](README.md)

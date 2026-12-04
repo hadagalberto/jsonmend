@@ -26,7 +26,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run lint
       - run: npm run typecheck
-      - run: npm run build
+      - name: Build and enforce the core gzip budget
+        run: npm run build
       - run: npm run test:built
       - name: Smoke-test additional available runtimes
         shell: bash

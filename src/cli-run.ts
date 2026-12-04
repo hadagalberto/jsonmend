@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs';
 import { createParser } from './index.js';
+import { compileSchema } from './schema.js';
 import type {
   JsonValue,
   RepairOptions,
@@ -8,7 +9,8 @@ import type {
   RepairParserEvent,
 } from './index.js';
 
-const usage = 'Usage: jsonmend [--repair] [--ndjson] [--partial] [file|-]';
+const usage =
+  'Usage: jsonmend [--repair] [--schema s.json] [--ndjson] [--partial] [file|-]';
 
 interface CliIO {
   readonly stdin: AsyncIterable<Uint8Array>;
@@ -24,15 +26,24 @@ export async function runCli(
   let partial = false;
   let ndjson = false;
   let file: string | undefined;
+  let schemaFile: string | undefined;
   let options = true;
 
-  for (const arg of args) {
+  const remaining = args.values();
+  for (const arg of remaining) {
     if (options && arg === '--help') {
       await io.stdout(usage);
       return 0;
     }
     if (options && arg === '--repair') {
       repair = true;
+    } else if (options && arg === '--schema') {
+      const path = remaining.next().value;
+      if (schemaFile !== undefined || !path || path.startsWith('-')) {
+        await io.stderr(usage);
+        return 2;
+      }
+      schemaFile = path;
     } else if (options && arg === '--partial') {
       partial = true;
     } else if (options && arg === '--ndjson') {
@@ -74,9 +85,6 @@ export async function runCli(
         }
       },
     };
-  const parser = repair
-    ? createParser({ ...parserOptions, mode: 'repair' })
-    : createParser(parserOptions);
 
   async function flushDiagnostics(): Promise<void> {
     for (const diagnostic of diagnostics)
@@ -96,6 +104,20 @@ export async function runCli(
   }
 
   try {
+    let schemaOptions = {};
+    if (schemaFile !== undefined) {
+      const schemaParser = createParser();
+      for await (const chunk of createReadStream(
+        schemaFile,
+      ) as AsyncIterable<Uint8Array>) {
+        schemaParser.write(chunk);
+      }
+      schemaOptions = { schema: compileSchema(schemaParser.end()) };
+    }
+    const parser = repair
+      ? createParser({ ...parserOptions, ...schemaOptions, mode: 'repair' })
+      : createParser({ ...parserOptions, ...schemaOptions });
+
     const source =
       file === undefined || file === '-'
         ? io.stdin

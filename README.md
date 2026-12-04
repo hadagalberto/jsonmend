@@ -28,6 +28,10 @@ Opt in with createParser({ mode: 'repair' }) or jsonmend --repair to fix common 
 
 Compile a draft 2020-12 subset schema with `jsonmend/schema` to validate each streamed record, detect prefixes that cannot become valid, or opt in to numeric coercion. The [schema reference](docs/schemas.md) shows how to validate the final value with Zod through Standard Schema. The adapter also supports Valibot.
 
-Use `jsonmend` with a file path or feed it standard input. The `--partial` option emits snapshot JSON lines. The `--ndjson` option reads one value per line. See the [strict parser reference](docs/strict-json.md) for limits, events, framing, extraction, and CLI exit codes.
+Use [`jsonmend/llm`](docs/llm.md) to assemble function arguments and read partial snapshots from OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages streams.
+
+Use `jsonmend` with a file path or feed it standard input. Pass `--schema s.json` to validate with a schema file. The `--partial` option emits snapshot JSON lines. The `--ndjson` option reads one value per line. See the [strict parser reference](docs/strict-json.md) for limits, events, framing, extraction, and CLI exit codes.
+
+The [benchmarks](docs/benchmarks.md) report parsing throughput. CI checks the core entry point against an 8 KiB gzip budget.
 
 [Leia em português](README.pt-BR.md)

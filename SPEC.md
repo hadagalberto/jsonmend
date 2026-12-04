@@ -48,11 +48,12 @@ Coercion follows explicit numeric types through container schemas, local referen
 ## LLM helpers
 
 - Accumulate tool-call argument deltas from OpenAI Chat Completions (`tool_calls[].function.arguments` deltas), OpenAI Responses (`response.function_call_arguments.delta`) and Anthropic Messages (`input_json_delta` / `partial_json`) streams, per tool-call index/id, with partial snapshots. Fixtures are hand-written from each provider's official API reference (cite the doc pages); no network, no SDK required at runtime.
+- Expose the accumulators through the optional `jsonmend/llm` entry point to keep provider adapters out of the core gzip budget. Accept decoded events from one stream and reuse a strict single-value parser per argument stream. Return partial snapshots during writes and per-call results at `end()` so a syntax error in one tool's arguments does not drop the others. Arguments must form a JSON object. The parser limits apply to each call and the caller can cap the total number of tracked calls.
 - `extractJson(text, options?)` finds a strict JSON payload in a full LLM answer. It prefers the first labeled JSON or unlabelled backtick fence. Without a fence, it parses a standalone scalar or takes the first object or array beginning in the text. Fenced content must contain exactly one JSON text. Extraction reports source-relative coordinates and applies the size limit to the entire answer. Candidate selection is deterministic and parses a single selected region to avoid unbounded retries on ambiguous prose.
 
 ## CLI
 
-`jsonmend [--repair] [--schema s.json] [--ndjson] [--partial] [file|-]` — reads stdin or a file, writes normalised JSON (or JSON-lines of partial snapshots), prints diagnostics to stderr, exit codes documented.
+`jsonmend [--repair] [--schema s.json] [--ndjson] [--partial] [file|-]` — reads stdin or a file, writes normalised JSON (or JSON-lines of partial snapshots), prints diagnostics to stderr, exit codes documented. Compile the schema from a separate strict JSON file before reading data and validate repaired records after repair. Use the existing exit codes (0 for success, 1 for data or I/O failures including schema errors, and 2 for usage errors) so scripts can keep using the same status handling.
 
 ## Quality bar
 

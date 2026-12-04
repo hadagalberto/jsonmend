@@ -217,3 +217,92 @@ it('combines repair with NDJSON and partial output', async () => {
     ],
   });
 });
+const fixture = (name: string) =>
+  fileURLToPath(new URL('./fixtures/' + name, import.meta.url));
+const schemaPath = fixture('cli-schema.json');
+
+function runBin(args: string[], input?: string) {
+  const result = spawnSync(process.execPath, [cli, ...args], {
+    input,
+    timeout: 5_000,
+    maxBuffer: 64 * 1024,
+    encoding: 'utf8',
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.signal).toBeNull();
+  return result;
+}
+
+it('validates repaired records with a schema in the built CLI', () => {
+  // Draft 2020-12 permits 2 for an integer property, but rejects the string
+  // "3". additionalProperties:false also rules out the injected member.
+  // https://json-schema.org/draft/2020-12/json-schema-validation
+  // https://json-schema.org/draft/2020-12/json-schema-core
+  const args = ['--repair', '--schema', schemaPath, '--ndjson', '--partial'];
+  const valid = runBin(args, '{n: 2,}\n');
+  expect(valid.status).toBe(0);
+  expect(valid.stdout).toBe(
+    '{"value":{"n":2},"completed":["","/n"],"inProgress":[]}\n',
+  );
+  expect(valid.stderr).toContain('"kind":"trailing-comma"');
+
+  for (const invalid of ['{n: "3"}', '{n: 3, __proto__: {inserted: true}}']) {
+    const result = runBin(args, '{n: 2}\n' + invalid + '\n{n: 4}\n');
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe(
+      '{"value":{"n":2},"completed":["","/n"],"inProgress":[]}\n',
+    );
+    expect(result.stderr).toMatch(/jsonmend: .*line 2/);
+  }
+});
+
+it('loads files, rejects malformed schema files, and reports schema usage errors', () => {
+  const data = fixture('JSONTestSuite/test_parsing/y_array_empty.json');
+  expect(runBin([data]).stdout).toBe('[]\n');
+  expect(runBin([data, '--schema', schemaPath]).status).toBe(1);
+
+  for (const [filename, diagnostic] of [
+    ['cli-invalid-schema.json', /jsonmend: .*line 1/],
+    ['cli-unsupported-schema.json', /unevaluatedProperties/],
+    ['cli-absent-schema.json', /ENOENT/],
+  ] as const) {
+    const result = runBin(['--schema', fixture(filename)], '{}');
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(diagnostic);
+  }
+  for (const args of [
+    ['--schema'],
+    ['--schema', '--partial'],
+    ['--schema', schemaPath, '--schema', schemaPath],
+  ]) {
+    const result = runBin(args, '{}');
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('Usage');
+  }
+  expect(runBin(['--help']).stdout).toContain('--schema');
+});
+
+it('validates stdin with a schema and fails before writing data for a bad schema', async () => {
+  expect(await run(['--schema', schemaPath], '{"n":7}')).toEqual({
+    status: 0,
+    stdout: ['{"n":7}'],
+    stderr: [],
+  });
+  expect(await run(['--schema', schemaPath], '{"n":7.5}')).toMatchObject({
+    status: 1,
+    stdout: [],
+    stderr: [expect.stringMatching(/type.*\/n/)],
+  });
+  expect(
+    await run(['--schema', fixture('cli-invalid-schema.json')], '{"n":7}'),
+  ).toMatchObject({
+    status: 1,
+    stdout: [],
+  });
+  expect(await run(['--schema', ''], '{}')).toMatchObject({
+    status: 2,
+    stdout: [],
+  });
+});

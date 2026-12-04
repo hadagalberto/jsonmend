@@ -76,15 +76,23 @@ The helper uses these rules even when a bracket belongs to prose or an earlier f
 
 Input is consumed once, and a number delimiter also enters the surrounding grammar. Each token unit is stored and copied at most once, each input byte goes through bounded decoder state, and each container is opened and closed once. The operation counter covers decoding, grammar transitions, token accumulation and copying, member insertion, closing containers, and event creation. Tests bound the counter for inputs that grow in length, width and depth. The parser does not recursively descend through the JavaScript call stack.
 
-The linear bound covers parser work for fixed limits. It excludes event consumer work, optional rendering of snapshots and pointer strings, and the JavaScript engine's native number conversion costs when the number length limit is raised. Use exact string mode if you need to preserve numeric spelling and avoid native numeric conversion. Repeatedly reading or serializing growing snapshots can produce quadratic output. The core ESM entry point includes repair mode and optional schema hooks. The build enforces an 8 KiB gzip budget across that entry point and its shared imports. Schema compilation and validation are available from the separate schema entry point.
+The linear bound covers parser work for fixed limits. It excludes event consumer work, optional rendering of snapshots and pointer strings, and the JavaScript engine's native number conversion costs when the number length limit is raised. Use exact string mode if you need to preserve numeric spelling and avoid native numeric conversion. Repeatedly reading or serializing growing snapshots can produce quadratic output. The core ESM entry point includes repair mode and optional schema hooks. The build enforces an 8 KiB gzip budget across that entry point and its shared imports. Schema compilation and validation are available from the separate schema entry point. See the [benchmark results](benchmarks.md) for the measured bundle size and throughput.
 
 ## CLI
 
-`jsonmend [--ndjson] [--partial] [file|-]` reads UTF-8 from a file or, when omitted or specified as `-`, standard input. By default it writes one normalized JSON line after successful validation. With `--ndjson`, it writes each validated record as one JSON line. With `--partial`, it writes snapshot JSON lines for records completed within a chunk and the latest pending update in each chunk or at EOF. Partial lines may precede a parse error.
+`jsonmend [--repair] [--schema s.json] [--ndjson] [--partial] [file|-]` reads UTF-8 from a file or, when omitted or specified as `-`, standard input. By default it writes one normalized JSON line after successful validation. With `--ndjson`, it writes each validated record as one JSON line. With `--partial`, it writes snapshot JSON lines for records completed within a chunk and the latest pending update in each chunk or at EOF. Partial lines may precede a parse error.
 
 Use `--repair` to apply the [documented repair rules](repair.md) and emit one JSON diagnostic per edit on stderr.
 
-Exit status is `0` on success, `1` on input, parse, or I/O failure, and `2` for incorrect arguments. The CLI uses JavaScript number normalization. In particular, decimal spellings can change and values that overflow to infinity serialize as `null`.
+Use `--schema s.json` to load one strict UTF-8 JSON schema from a file using the [supported draft 2020-12 subset](schemas.md). The CLI validates each record after parsing or repair. NDJSON records already written remain on stdout if a later record fails. In partial mode, snapshots of an unfinished record are previews and can precede a validation failure.
+
+| Exit status | Meaning                                                                              |
+| ----------: | ------------------------------------------------------------------------------------ |
+|           0 | Success or `--help`                                                                  |
+|           1 | Input syntax, UTF-8, or limit error, invalid schema, schema mismatch, or I/O failure |
+|           2 | Incorrect arguments                                                                  |
+
+The CLI uses JavaScript number normalization. In particular, decimal spellings can change and values that overflow to infinity serialize as `null`.
 
 ## JSONTestSuite decisions
 

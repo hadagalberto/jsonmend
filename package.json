@@ -31,12 +31,25 @@
         "types": "./dist/schema.d.cts",
         "default": "./dist/schema.cjs"
       }
+    },
+    "./llm": {
+      "import": {
+        "types": "./dist/llm.d.ts",
+        "default": "./dist/llm.js"
+      },
+      "require": {
+        "types": "./dist/llm.d.cts",
+        "default": "./dist/llm.cjs"
+      }
     }
   },
   "typesVersions": {
     "*": {
       "schema": [
         "./dist/schema.d.ts"
+      ],
+      "llm": [
+        "./dist/llm.d.ts"
       ]
     }
   },
@@ -55,7 +68,8 @@
     "test:built": "vitest run --coverage",
     "build": "tsdown --fail-on-warn && node scripts/check-build.mjs",
     "publint": "publint --strict",
-    "attw": "attw --pack ."
+    "attw": "attw --pack .",
+    "benchmark": "npm run build && node scripts/benchmark.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.2",
@@ -65,6 +79,7 @@
     "eslint": "^10.16.0",
     "fast-check": "^4.0.0",
     "jsonrepair": "3.15.0",
+    "partial-json": "0.1.7",
     "prettier": "^3.6.0",
     "publint": "^0.3.0",
     "tsdown": "^0.20.3",

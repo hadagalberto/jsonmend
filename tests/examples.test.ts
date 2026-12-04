@@ -7,6 +7,7 @@ const documents = [
   'docs/strict-json.md',
   'docs/repair.md',
   'docs/schemas.md',
+  'docs/llm.md',
 ];
 
 it.each(documents)('runs the JavaScript examples in %s', async (filename) => {
@@ -27,6 +28,11 @@ it.each(documents)('runs the JavaScript examples in %s', async (filename) => {
       .replaceAll(
         "from 'jsonmend/schema'",
         'from ' + JSON.stringify(schemaEntry),
+      )
+      .replaceAll(
+        "from 'jsonmend/llm'",
+        'from ' +
+          JSON.stringify(new URL('../dist/llm.js', import.meta.url).href),
       )
       .replaceAll(
         "from 'zod'",

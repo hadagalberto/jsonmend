@@ -5,12 +5,15 @@ import { createRequire } from 'node:module';
 import { URL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import vm from 'node:vm';
+import ts from 'typescript';
 import { createParser } from 'jsonmend';
+import { createToolCallAccumulator } from 'jsonmend/llm';
 import { compileSchema, SchemaValidationError } from 'jsonmend/schema';
 
 const require = createRequire(import.meta.url);
 const cjs = require('jsonmend');
 const cjsSchema = require('jsonmend/schema');
+const cjsLlm = require('jsonmend/llm');
 const dist = new URL('../dist/', import.meta.url);
 const measured = new Set();
 function measureEsm(file) {
@@ -18,11 +21,9 @@ function measureEsm(file) {
   measured.add(file);
   const source = readFileSync(new URL(file, dist), 'utf8');
   let size = gzipSync(source).byteLength;
-  for (const [, dependency] of source.matchAll(
-    /\bfrom\s*["'\x60]([^"'\x60]+)["'\x60]/g,
-  )) {
-    assert.match(dependency, /^\.\/[\w-]+\.js$/);
-    size += measureEsm(dependency);
+  for (const { fileName } of ts.preProcessFile(source).importedFiles) {
+    assert.match(fileName, /^\.\/[\w-]+\.js$/);
+    size += measureEsm(fileName);
   }
   return size;
 }
@@ -80,5 +81,23 @@ for (const [factory, compile, SchemaError] of [
   const rejected = factory({ schema: compile(false) });
   rejected.write('42');
   assert.throws(() => rejected.end(), SchemaError);
+}
+const browserLlm = loadBrowser('./llm.cjs');
+for (const factory of [
+  createToolCallAccumulator,
+  cjsLlm.createToolCallAccumulator,
+  browserLlm.createToolCallAccumulator,
+]) {
+  const accumulator = factory('openai-responses');
+  accumulator.write({
+    type: 'response.function_call_arguments.delta',
+    item_id: 'item-a',
+    output_index: 0,
+    delta: '{"ready":true}',
+  });
+  assert.equal(
+    JSON.stringify(accumulator.end()),
+    '[{"index":0,"id":"item-a","value":{"ready":true}}]',
+  );
 }
 console.log('Core ESM gzip: ' + size + ' bytes (budget 8192)');
