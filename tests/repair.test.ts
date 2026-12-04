@@ -77,6 +77,23 @@ const divergences = [
   ['inline-fence', fence + 'json {"a":1} ' + fence, null, '{"a":1}'],
   ['mongo-wrapper', 'NumberLong("2")', null, '"2"'],
   ['escaped-document', '{\\"a\\": \\"b\\"}', null, '{"a":"b"}'],
+  ['valid-document', '["["]', '["["]', '["",[""]]'],
+  ['truncated-literal', '{"a":tru', null, '{"a":"tru"}'],
+  ['truncated-key', '{"a":"b","c', null, '{"a":"b","c":null}'],
+  ['truncated-string-boundary', '{"k":"]', '{"k":"]"}', '{"k":""}'],
+  [
+    'unescaped-quote',
+    '{"text": "He said "hi" ok"}',
+    null,
+    '{"text":"He said \\"hi\\" ok"}',
+  ],
+  ['unescaped-apostrophe', "{'a': 'it's'}", null, '{"a":"it\\"s"}'],
+  [
+    'fence-with-prose',
+    'Sure:\n' + fence + 'json\n{"a":1}\n' + fence + '\nDone.',
+    '{"a":1}',
+    '["Sure:",{"a":1},"","\\nDone."]',
+  ],
 ] as const;
 
 it.each(divergences)(
@@ -538,4 +555,233 @@ it('reports prose in another language after an unfenced payload', () => {
       { kind: 'prose', offset: 18 },
     ],
   });
+});
+
+// Independent truncation oracle. A prefix of valid JSON is scanned with the
+// RFC 8259 grammar (§§2–7) to find where it was cut. docs/repair.md defines
+// the expected result for each place: EOF closes an open string and the open
+// containers in order and drops a trailing comma; a cut inside a literal, a
+// key, an incomplete number, or before a member's value is rejected; a cut
+// inside an escape keeps its backslash as text. The expected value is then
+// JSON.parse of the prefix completed by those rules.
+// https://www.rfc-editor.org/rfc/rfc8259
+type Cut =
+  | {
+      readonly kind: 'closable';
+      readonly text: string;
+      readonly added: boolean;
+    }
+  | {
+      readonly kind:
+        | 'empty'
+        | 'truncated-literal'
+        | 'incomplete-number'
+        | 'truncated-key'
+        | 'missing-value';
+    };
+
+function classifyCut(prefix: string): Cut & { readonly inString: boolean } {
+  const backslash = String.fromCharCode(92);
+  const stack: ('[' | '{')[] = [];
+  // Object member states: key, colon, value, after. Array: value, after.
+  const states: string[] = [];
+  let string: 'key' | 'value' | undefined;
+  let escape = -1;
+  let hex = 0;
+  let literal = false;
+  let number = '';
+  let comma = -1;
+  // Set from the closure below once a complete top-level value is read.
+  const done = { root: false };
+  const setAfter = () => {
+    if (states.length) states[states.length - 1] = 'after';
+    else done.root = true;
+  };
+  for (let index = 0; index < prefix.length; index++) {
+    const char = prefix.charAt(index);
+    if (string) {
+      if (escape >= 0) {
+        if (hex > 0) hex--;
+        else if (char === 'u') hex = 4;
+        if (hex === 0) escape = -1;
+      } else if (char === backslash) escape = index;
+      else if (char === '"') {
+        if (string === 'key') states[states.length - 1] = 'colon';
+        else setAfter();
+        string = undefined;
+      }
+      continue;
+    }
+    if (number && !/[\d.eE+-]/.test(char)) {
+      number = '';
+      setAfter();
+    }
+    if (literal && !/[a-z]/.test(char)) literal = false;
+    if (/[\d.eE+-]/.test(char) && (number || !literal)) {
+      if (!number) comma = -1;
+      number += char;
+      continue;
+    }
+    if (literal) continue;
+    if (char === '[' || char === '{') {
+      stack.push(char);
+      states.push(char === '[' ? 'value' : 'key');
+      comma = -1;
+    } else if (char === ']' || char === '}') {
+      stack.pop();
+      states.pop();
+      setAfter();
+    } else if (char === '"') {
+      const state = states.at(-1);
+      string = state === 'key' ? 'key' : 'value';
+      comma = -1;
+    } else if (char === ':') states[states.length - 1] = 'value';
+    else if (char === ',') {
+      comma = index;
+      states[states.length - 1] = stack.at(-1) === '{' ? 'key' : 'value';
+    } else if (/[a-z]/.test(char)) {
+      literal = true;
+      comma = -1;
+      // A literal is complete once its spelling is; the grammar forbids more letters.
+      const word = /^(?:true|false|null)/.exec(prefix.slice(index));
+      if (word && index + word[0].length <= prefix.length) {
+        index += word[0].length - 1;
+        literal = false;
+        setAfter();
+      }
+    }
+  }
+  const closers = stack
+    .slice()
+    .reverse()
+    .map((open) => (open === '[' ? ']' : '}'))
+    .join('');
+  const inString = string !== undefined;
+  if (literal) return { kind: 'truncated-literal', inString };
+  if (string === 'key') return { kind: 'truncated-key', inString };
+  if (number && !/\d$/.test(number))
+    return { kind: 'incomplete-number', inString };
+  const state = states.at(-1);
+  if (
+    !string &&
+    !number &&
+    (state === 'colon' || state === 'value') &&
+    comma < 0 &&
+    stack.at(-1) === '{'
+  )
+    return { kind: 'missing-value', inString };
+  if (string === 'value') {
+    // An unfinished escape keeps its backslash: double it to spell that text.
+    const text =
+      escape >= 0
+        ? prefix.slice(0, escape) + backslash + prefix.slice(escape)
+        : prefix;
+    return {
+      kind: 'closable',
+      text: text + '"' + closers,
+      added: true,
+      inString,
+    };
+  }
+  if (comma >= 0)
+    return {
+      kind: 'closable',
+      text: prefix.slice(0, comma) + prefix.slice(comma + 1) + closers,
+      added: true,
+      inString,
+    };
+  if (!done.root && stack.length === 0 && !number)
+    return { kind: 'empty', inString };
+  return {
+    kind: 'closable',
+    text: prefix + closers,
+    added: closers !== '',
+    inString,
+  };
+}
+
+// jsonrepair 3.15.0 rejects some complete, valid JSON texts, such as
+// {"a":"x{"} and ["["]. A disagreement on a cut is attributed to that
+// behavior when jsonrepair also disagrees with JSON.parse on the text that
+// the documented rules complete.
+function rejectsValid(text: string): boolean {
+  try {
+    return (
+      JSON.stringify(JSON.parse(jsonrepair(text))) !==
+      JSON.stringify(JSON.parse(text))
+    );
+  } catch {
+    return true;
+  }
+}
+
+// Divergence identifiers documented in docs/divergences.md for truncated
+// prefixes of valid JSON, keyed by the independent cut class.
+const truncationDivergences: Record<string, string> = {
+  'valid-document': 'valid-document',
+  'truncated-literal': 'truncated-literal',
+  'incomplete-number': 'incomplete-number',
+  'truncated-key': 'truncated-key',
+  'missing-value': 'missing-value',
+  string: 'truncated-string-boundary',
+  'dangling-escape': 'dangling-escape',
+};
+
+it('repairs every truncated prefix of valid JSON as documented and lists each jsonrepair divergence', () => {
+  const docs = readFileSync(
+    new URL('../docs/divergences.md', import.meta.url),
+    'utf8',
+  );
+  for (const id of Object.values(truncationDivergences))
+    expect(docs).toContain('\x60' + id + '\x60');
+  fc.assert(
+    fc.property(
+      fc.jsonValue({ maxDepth: 3 }),
+      fc.constantFrom(undefined, 2),
+      (value, indent) => {
+        const source = JSON.stringify(value, null, indent);
+        for (let end = 0; end <= source.length; end++) {
+          const prefix = source.slice(0, end);
+          const cut = classifyCut(prefix);
+          let ours: unknown;
+          if (cut.kind === 'closable') {
+            const result = repair(prefix);
+            ours = JSON.parse(cut.text);
+            expect(result.value).toStrictEqual(ours);
+            expect(result.truncated).toBe(cut.added);
+          } else {
+            expect(() => repair(prefix)).toThrow(JsonParseError);
+          }
+          let theirs: unknown;
+          let rejected = false;
+          try {
+            theirs = JSON.parse(jsonrepair(prefix));
+          } catch {
+            rejected = true;
+          }
+          const agree =
+            cut.kind === 'closable'
+              ? !rejected && JSON.stringify(theirs) === JSON.stringify(ours)
+              : rejected;
+          if (!agree) {
+            const key =
+              cut.kind !== 'closable'
+                ? cut.kind
+                : rejectsValid(cut.text)
+                  ? 'valid-document'
+                  : cut.inString && /\\(?:u[\da-fA-F]{0,3})?$/.test(prefix)
+                    ? 'dangling-escape'
+                    : cut.inString
+                      ? 'string'
+                      : 'unclassified';
+            expect([key, prefix]).toEqual([
+              truncationDivergences[key] === undefined ? '' : key,
+              prefix,
+            ]);
+          }
+        }
+      },
+    ),
+    { numRuns: 200 },
+  );
 });
