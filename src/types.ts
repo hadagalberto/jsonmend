@@ -60,6 +60,7 @@ export type ParserEvent =
 export type ParserFraming = 'single' | 'ndjson' | 'concatenated';
 
 export interface ParserOptions {
+  readonly mode?: 'strict';
   readonly framing?: ParserFraming;
   readonly maxDepth?: number;
   readonly maxStringLength?: number;
@@ -70,6 +71,47 @@ export interface ParserOptions {
   readonly onEvent?: (event: ParserEvent) => void;
 }
 
+export type RepairDiagnosticKind =
+  | 'prose'
+  | 'fence'
+  | 'comment'
+  | 'trailing-comma'
+  | 'missing-comma'
+  | 'quotes'
+  | 'unquoted-key'
+  | 'control-character'
+  | 'invalid-escape'
+  | 'literal'
+  | 'truncated';
+
+export interface RepairDiagnostic {
+  readonly kind: RepairDiagnosticKind;
+  readonly offset: number;
+  readonly message: string;
+}
+
+export type RepairParserEvent =
+  | ParserEvent
+  | { readonly type: 'diagnostic'; readonly diagnostic: RepairDiagnostic };
+
+export interface RepairOptions extends Omit<ParserOptions, 'mode' | 'onEvent'> {
+  readonly onEvent?: (event: RepairParserEvent) => void;
+  readonly mode: 'repair';
+  readonly literalPolicy?: 'normalize' | 'reject' | 'string';
+}
+
+export interface RepairResult<Framing extends ParserFraming = 'single'> {
+  readonly value: Framing extends 'single' ? JsonValue : readonly JsonValue[];
+  readonly diagnostics: readonly RepairDiagnostic[];
+  readonly truncated: boolean;
+}
+
+export interface RepairParser<
+  Framing extends ParserFraming = 'single',
+> extends Omit<Parser<Framing>, 'end'> {
+  end(): RepairResult<Framing>;
+}
+
 export interface Parser<Framing extends ParserFraming = 'single'> {
   readonly operations: number;
   write(chunk: string | Uint8Array): void;
@@ -78,9 +120,13 @@ export interface Parser<Framing extends ParserFraming = 'single'> {
 
 export type ExtractJsonOptions = Pick<
   ParserOptions,
+  | 'mode'
   | 'maxDepth'
   | 'maxStringLength'
   | 'maxNumberLength'
   | 'maxTotalSize'
   | 'numberMode'
 >;
+
+export type RepairExtractOptions = Omit<ExtractJsonOptions, 'mode'> &
+  Pick<RepairOptions, 'mode' | 'literalPolicy'>;

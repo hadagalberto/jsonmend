@@ -76,11 +76,13 @@ The helper uses these rules even when a bracket belongs to prose or an earlier f
 
 Input is consumed once, and a number delimiter also enters the surrounding grammar. Each token unit is stored and copied at most once, each input byte goes through bounded decoder state, and each container is opened and closed once. The operation counter covers decoding, grammar transitions, token accumulation and copying, member insertion, closing containers, and event creation. Tests bound the counter for inputs that grow in length, width and depth. The parser does not recursively descend through the JavaScript call stack.
 
-The linear bound covers parser work for fixed limits. It excludes event consumer work, optional rendering of snapshots and pointer strings, and the JavaScript engine's native number conversion costs when the number length limit is raised. Use exact string mode if you need to preserve numeric spelling and avoid native numeric conversion. Repeatedly reading or serializing growing snapshots can produce quadratic output. The ESM core is about 5.6 KiB gzipped. The build enforces an 8 KiB gzip budget.
+The linear bound covers parser work for fixed limits. It excludes event consumer work, optional rendering of snapshots and pointer strings, and the JavaScript engine's native number conversion costs when the number length limit is raised. Use exact string mode if you need to preserve numeric spelling and avoid native numeric conversion. Repeatedly reading or serializing growing snapshots can produce quadratic output. The ESM bundle includes repair mode and is about 7.3 KiB gzipped. The build enforces an 8 KiB gzip budget.
 
 ## CLI
 
 `jsonmend [--ndjson] [--partial] [file|-]` reads UTF-8 from a file or, when omitted or specified as `-`, standard input. By default it writes one normalized JSON line after successful validation. With `--ndjson`, it writes each validated record as one JSON line. With `--partial`, it writes snapshot JSON lines for records completed within a chunk and the latest pending update in each chunk or at EOF. Partial lines may precede a parse error.
+
+Use `--repair` to apply the [documented repair rules](repair.md) and emit one JSON diagnostic per edit on stderr.
 
 Exit status is `0` on success, `1` on input, parse, or I/O failure, and `2` for incorrect arguments. The CLI uses JavaScript number normalization. In particular, decimal spellings can change and values that overflow to infinity serialize as `null`.
 

@@ -1,4 +1,17 @@
 import { findJsonFence } from './payload.js';
+import {
+  isJsonWord,
+  literalValues,
+  openerAt,
+  proseAt,
+  quoteEnd,
+  RepairSource,
+  startsProse,
+  strictWordAt,
+  validEscape,
+  valueStarts,
+  wordAt,
+} from './repair.js';
 import { Container, pointer, setMember, snapshot } from './snapshot.js';
 import type { Path, ViewNode } from './snapshot.js';
 import { JsonParseError } from './types.js';
@@ -12,6 +25,12 @@ import type {
   ParserFraming,
   ParserOptions,
   PatchOperation,
+  RepairDiagnosticKind,
+  RepairExtractOptions,
+  RepairOptions,
+  RepairParser,
+  RepairParserEvent,
+  RepairResult,
 } from './types.js';
 
 type State =
@@ -139,7 +158,7 @@ function nextNumberState(
   return undefined;
 }
 
-class StrictParser implements Parser<ParserFraming> {
+class JsonParser {
   private readonly depthLimit: number;
   private readonly stringLimit: number;
   private readonly numberLimit: number;
@@ -167,13 +186,15 @@ class StrictParser implements Parser<ParserFraming> {
   private maxByte = 0xbf;
 
   private result: JsonValue | undefined;
+  private source: RepairSource | undefined;
   private emitting = false;
   private failure: { readonly cause: unknown } | undefined;
 
   constructor(
-    options: ParserOptions,
+    options: ParserOptions | RepairOptions,
     private readonly framing: ParserFraming = 'single',
     private readonly onEvent?: ParserOptions['onEvent'],
+    source?: RepairSource,
   ) {
     this.depthLimit = limit(options.maxDepth, 512, 'maxDepth');
     this.stringLimit = limit(
@@ -186,6 +207,7 @@ class StrictParser implements Parser<ParserFraming> {
     this.numberMode = options.numberMode ?? 'number';
     this.partialMode = onEvent ? (options.partial ?? 'off') : 'off';
     this.records = framing === 'single' ? undefined : [];
+    this.source = source;
   }
 
   get operations(): number {
@@ -221,6 +243,11 @@ class StrictParser implements Parser<ParserFraming> {
     if (this.pendingRecordCR) this.fail('Expected LF after CR in NDJSON');
     if (this.remainingBytes > 0)
       this.fail('Incomplete UTF-8 sequence', 'INVALID_UTF8');
+    const repair = this.source;
+    if (repair) {
+      this.source = undefined;
+      this.repairInput(repair, repair.take());
+    }
     this.finishValue();
     const value = this.root;
     if (this.records) {
@@ -264,8 +291,368 @@ class StrictParser implements Parser<ParserFraming> {
     return this.end();
   }
 
-  private skipText(text: string, end: number): void {
-    while (this.offset < end) this.advance(text.charAt(this.offset));
+  private repairInput(
+    repair: RepairSource,
+    text: string,
+    lineComplete = false,
+  ): void {
+    const base = repair.offset;
+    this.offset = base;
+    this.line = repair.line;
+    this.column = 1;
+    this.afterCR = false;
+    // Payload selection does a bounded number of full-source scans.
+    this.work += text.length;
+    const ndjson = this.framing === 'ndjson';
+    const fence = ndjson ? undefined : findJsonFence(text);
+    const end = fence?.end ?? text.length;
+    if (fence) {
+      this.discardProse(repair, text, 0, fence.open);
+      this.diagnose(
+        repair,
+        'fence',
+        'Removed an opening Markdown fence',
+        fence.open,
+      );
+      this.skipText(text, fence.start);
+    }
+
+    let selected = ndjson || fence !== undefined;
+    let rootContainer = false;
+    let quote = '"';
+    let comma = 0;
+    while (this.offset - base < end) {
+      const index = this.offset - base;
+      const char = text.charAt(index);
+      this.work++;
+      if (ndjson && char === '\r') {
+        if (text.charAt(index + 1) !== '\n')
+          this.fail('Expected LF after CR in NDJSON');
+        this.consume('\r');
+        this.consume('\n');
+        continue;
+      }
+      if (ndjson && char === '\n') {
+        this.consume(char);
+        continue;
+      }
+      const token = this.token;
+      if (token?.kind === 'string') {
+        this.repairString(repair, text, end, token, quote, char);
+        continue;
+      }
+
+      const frame = this.stack.at(-1);
+      const comment =
+        char === '#' ||
+        (char === '/' &&
+          '/*'.includes(text.charAt(index + 1)) &&
+          index + 1 < end);
+      if (token?.kind === 'number' && !nextNumberState(token.state, char)) {
+        const structural =
+          char === '[' || char === '{' || quoteEnd(char) !== undefined;
+        if (
+          comment ||
+          whitespace(char) ||
+          char === ',' ||
+          char === ']' ||
+          char === '}' ||
+          (frame !== undefined && structural) ||
+          (this.framing === 'concatenated' &&
+            frame === undefined &&
+            (nonDigitValueStarts.has(char) || structural))
+        ) {
+          this.finishNumber(token);
+          this.commitConcatenated();
+        }
+      }
+      if (comment && this.token === undefined) {
+        this.skipComment(repair, text, end, ndjson);
+        continue;
+      }
+      if (
+        this.token ||
+        whitespace(char) ||
+        (this.offset === 0 && char === '\ufeff')
+      ) {
+        this.consume(char);
+        continue;
+      }
+
+      const concatRoot = !frame && this.framing === 'concatenated';
+      const word = concatRoot
+        ? (strictWordAt(text, index) ?? wordAt(text, index))
+        : wordAt(text, index);
+      const valueStart = valueStarts(char, word);
+      if (!selected) {
+        selected = true;
+        if (!valueStart) {
+          const opener = openerAt(text, index);
+          if (opener !== undefined) {
+            this.discardProse(repair, text, index, opener);
+            this.skipText(text, opener);
+            continue;
+          }
+        }
+      }
+
+      if (
+        !frame &&
+        !fence &&
+        !ndjson &&
+        rootContainer &&
+        !valueStart &&
+        startsProse(text, index)
+      ) {
+        this.discardProse(repair, text, index, end);
+        this.skipText(text, end);
+        break;
+      }
+      if (!frame) rootContainer = char === '[' || char === '{';
+
+      if (frame?.state === 'arrayAfter' || frame?.state === 'objectAfter') {
+        const next =
+          frame.state === 'arrayAfter'
+            ? valueStart
+            : word !== undefined || quoteEnd(char) !== undefined;
+        if (char === ',') comma = this.offset;
+        else if (next) {
+          this.diagnose(repair, 'missing-comma', 'Inserted a missing comma');
+          this.consumeGrammar(',');
+        }
+      } else if (
+        frame &&
+        ((frame.state === 'arrayValue' && char === ']') ||
+          (frame.state === 'objectKey' && char === '}'))
+      ) {
+        this.diagnose(
+          repair,
+          'trailing-comma',
+          'Removed a trailing comma',
+          comma,
+        );
+        frame.state = char === ']' ? 'arrayAfter' : 'objectAfter';
+      }
+
+      const state = frame?.state;
+      const isKey = state === 'objectStart' || state === 'objectKey';
+      if (word !== undefined && isKey) {
+        this.diagnose(repair, 'unquoted-key', 'Quoted an object key');
+        this.readBareString(repair, text, index + word.length, true);
+        continue;
+      }
+      if (word !== undefined && !isKey) {
+        const value = literalValues.get(word);
+        if (value !== undefined) {
+          this.readRepairLiteral(repair, text, index + word.length, value);
+          continue;
+        }
+        if (!isJsonWord(word)) this.fail('Expected a JSON value');
+      }
+      const closing = quoteEnd(char);
+      if (closing !== undefined) {
+        quote = closing;
+        if (char !== '"')
+          this.diagnose(repair, 'quotes', 'Normalized a string delimiter');
+        this.consumeJson('"');
+        this.advance(char);
+      } else {
+        this.consume(char);
+      }
+    }
+
+    if (lineComplete) {
+      repair.offset = this.offset;
+      repair.line = this.line;
+      return;
+    }
+    this.closeUnfinished(repair, comma);
+    if (!ndjson && this.root === undefined && !this.records?.length) {
+      this.fail('Unexpected end of JSON input');
+    }
+    if (fence?.end !== undefined) {
+      this.diagnose(
+        repair,
+        'fence',
+        'Removed a closing Markdown fence',
+        fence.close,
+      );
+      this.discardProse(repair, text, fence.after, text.length);
+    } else if (fence) {
+      this.diagnose(repair, 'truncated', 'Missing closing Markdown fence');
+    }
+  }
+
+  private repairString(
+    repair: RepairSource,
+    text: string,
+    end: number,
+    token: StringToken,
+    quote: string,
+    char: string,
+  ): void {
+    if (token.mode !== 'plain') {
+      this.consume(char);
+      return;
+    }
+    if (char === quote) {
+      this.consumeString(token, '"');
+      this.commitConcatenated();
+    } else if (
+      char === '\\' &&
+      !validEscape(text, this.offset - repair.offset, end)
+    ) {
+      const index = this.offset - repair.offset;
+      const next = text.charAt(index + 1);
+      this.diagnose(repair, 'invalid-escape', 'Normalized an invalid escape');
+      if (index + 1 < end && next === quote) {
+        this.advance(char);
+        this.append(token, next);
+        this.advance(next);
+        return;
+      }
+      this.append(token, char);
+    } else if (char === '"' || char.charCodeAt(0) < 0x20) {
+      if (char !== '"') {
+        this.diagnose(
+          repair,
+          'control-character',
+          'Preserved an unescaped control character',
+        );
+      }
+      this.append(token, char);
+    } else {
+      this.consumeString(token, char);
+    }
+    this.advance(char);
+  }
+
+  private skipComment(
+    repair: RepairSource,
+    text: string,
+    end: number,
+    ndjson: boolean,
+  ): void {
+    const start = this.offset;
+    const base = repair.offset;
+    const index = start - base;
+    const block = text.startsWith('/*', index);
+    this.skipText(text, index + (text.charAt(index) === '#' ? 1 : 2), base);
+    while (this.offset - base < end) {
+      const current = this.offset - base;
+      const char = text.charAt(current);
+      if (char === '\r' || char === '\n') {
+        if (!block) break;
+        if (ndjson) this.fail('Block comments cannot span NDJSON records');
+      }
+      if (block && current + 1 < end && text.startsWith('*/', current)) {
+        this.skipText(text, current + 2, base);
+        this.diagnose(repair, 'comment', 'Removed a comment', start);
+        return;
+      }
+      this.advance(char);
+    }
+    if (block) this.fail('Unfinished block comment');
+    this.diagnose(repair, 'comment', 'Removed a comment', start);
+  }
+
+  private readBareString(
+    repair: RepairSource,
+    text: string,
+    end: number,
+    key: boolean,
+  ): void {
+    if (key) this.startKey('"');
+    else this.consumeJson('"');
+    const token = this.token as StringToken;
+    while (this.offset - repair.offset < end) {
+      const char = text.charAt(this.offset - repair.offset);
+      this.append(token, char);
+      this.advance(char);
+    }
+    this.consumeString(token, '"');
+    this.commitConcatenated();
+  }
+
+  private readRepairLiteral(
+    repair: RepairSource,
+    text: string,
+    end: number,
+    value: boolean | null,
+  ): void {
+    if (repair.literalPolicy === 'reject')
+      this.fail('Non-JSON literal rejected by literal policy');
+    this.diagnose(repair, 'literal', 'Normalized a non-JSON literal');
+    if (repair.literalPolicy === 'string') {
+      this.readBareString(repair, text, end, false);
+    } else {
+      this.consumeJson('n');
+      this.skipText(text, end, repair.offset);
+      this.finishScalar(value);
+      this.commitConcatenated();
+    }
+  }
+
+  private closeUnfinished(repair: RepairSource, comma: number): void {
+    if (this.token?.kind === 'string') {
+      this.diagnose(repair, 'truncated', 'Closed an unfinished string');
+      this.consumeString(this.token, '"');
+    }
+    if (this.token?.kind === 'number') this.finishNumber(this.token);
+    while (this.stack.length > 0) {
+      const frame = this.stack.at(-1) as Frame;
+      if (frame.state === 'objectColon' || frame.state === 'objectValue') {
+        this.fail('Unexpected end of JSON input');
+      }
+      if (frame.state === 'arrayValue' || frame.state === 'objectKey') {
+        this.diagnose(
+          repair,
+          'trailing-comma',
+          'Removed a trailing comma',
+          comma,
+        );
+      }
+      const array = Array.isArray(frame.container.value);
+      this.diagnose(
+        repair,
+        'truncated',
+        array ? 'Closed an unfinished array' : 'Closed an unfinished object',
+      );
+      this.close(frame);
+    }
+  }
+
+  private diagnose(
+    repair: RepairSource,
+    kind: RepairDiagnosticKind,
+    message: string,
+    offset = this.offset,
+  ): void {
+    const diagnostic = Object.freeze({ kind, offset, message });
+    if (kind === 'truncated') repair.truncated = true;
+    repair.diagnostics.push(diagnostic);
+    this.notify(repair.onEvent, { type: 'diagnostic', diagnostic });
+  }
+
+  private discardProse(
+    repair: RepairSource,
+    text: string,
+    start: number,
+    end: number,
+  ): void {
+    const offset = proseAt(text, start, end);
+    if (offset !== undefined)
+      this.diagnose(
+        repair,
+        'prose',
+        'Ignored text outside the JSON payload',
+        offset,
+      );
+  }
+
+  private skipText(text: string, end: number, base = 0): void {
+    while (this.offset - base < end)
+      this.advance(text.charAt(this.offset - base));
   }
 
   private finishValue(): void {
@@ -292,11 +679,18 @@ class StrictParser implements Parser<ParserFraming> {
   }
 
   private emit(event: ParserEvent): void {
-    if (!this.onEvent) return;
+    this.notify(this.onEvent, event);
+  }
+
+  private notify<Event extends RepairParserEvent>(
+    listener: ((event: Event) => void) | undefined,
+    event: Event,
+  ): void {
+    if (!listener) return;
     this.work++;
     this.emitting = true;
     try {
-      this.onEvent(event);
+      listener(event);
     } catch (cause) {
       this.failure ??= { cause };
       throw cause;
@@ -372,6 +766,17 @@ class StrictParser implements Parser<ParserFraming> {
 
   private consume(char: string): void {
     this.work++;
+    const source = this.source;
+    if (source) {
+      source.append(char);
+      this.advance(char);
+      if (this.framing === 'ndjson' && char === '\n') {
+        this.source = undefined;
+        this.repairInput(source, source.take(), true);
+        this.source = source;
+      }
+      return;
+    }
     if (this.framing === 'ndjson') {
       // Keep the CR position until LF arrives, even across a chunk boundary.
       if (this.pendingRecordCR && char !== '\n') {
@@ -392,6 +797,11 @@ class StrictParser implements Parser<ParserFraming> {
     }
 
     this.consumeJson(char);
+    this.commitConcatenated();
+    this.advance(char);
+  }
+
+  private commitConcatenated(): void {
     if (
       this.framing === 'concatenated' &&
       this.root !== undefined &&
@@ -399,7 +809,6 @@ class StrictParser implements Parser<ParserFraming> {
     ) {
       this.commitRecord(this.root);
     }
-    this.advance(char);
   }
 
   private consumeJson(char: string): void {
@@ -758,18 +1167,64 @@ class StrictParser implements Parser<ParserFraming> {
 }
 
 export function createParser<Framing extends ParserFraming>(
+  options: RepairOptions & { readonly framing: Framing },
+): RepairParser<Framing>;
+export function createParser(
+  options: RepairOptions & { readonly framing?: undefined },
+): RepairParser;
+export function createParser(
+  options: RepairOptions,
+): RepairParser<ParserFraming>;
+export function createParser<Framing extends ParserFraming>(
   options: ParserOptions & { readonly framing: Framing },
 ): Parser<Framing>;
 export function createParser(options?: ParserOptions): Parser;
 export function createParser(
-  options: ParserOptions = {},
-): Parser<ParserFraming> {
-  return new StrictParser(options, options.framing, options.onEvent);
+  options: ParserOptions | RepairOptions = {},
+): Parser<ParserFraming> | RepairParser<ParserFraming> {
+  const source =
+    options.mode === 'repair' ? new RepairSource(options) : undefined;
+  const parser = new JsonParser(
+    options,
+    options.framing,
+    options.onEvent,
+    source,
+  );
+  if (!source) return parser;
+  let result: RepairResult<ParserFraming> | undefined;
+  return {
+    get operations() {
+      return parser.operations;
+    },
+    write: (chunk) => {
+      parser.write(chunk);
+    },
+    end() {
+      return (result ??= Object.freeze({
+        value: parser.end(),
+        diagnostics: Object.freeze(source.diagnostics),
+        truncated: source.truncated,
+      }));
+    },
+  };
 }
 
 export function extractJson(
   text: string,
-  options: ExtractJsonOptions = {},
-): JsonValue {
-  return new StrictParser(options).extract(text);
+  options: RepairExtractOptions,
+): RepairResult;
+export function extractJson(
+  text: string,
+  options?: ExtractJsonOptions,
+): JsonValue;
+export function extractJson(
+  text: string,
+  options: ExtractJsonOptions | RepairExtractOptions = {},
+): JsonValue | RepairResult<ParserFraming> {
+  if (options.mode === 'repair') {
+    const parser = createParser(options);
+    parser.write(text);
+    return parser.end();
+  }
+  return new JsonParser(options).extract(text);
 }

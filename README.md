@@ -24,6 +24,8 @@ import { extractJson } from 'jsonmend';
 assert.deepEqual(extractJson('Result: {"ready":[true]}'), { ready: [true] });
 ```
 
+Opt in with createParser({ mode: 'repair' }) or jsonmend --repair to fix common LLM output and get source-positioned diagnostics. See the [repair reference](docs/repair.md) for the supported edits and literal policies.
+
 Use `jsonmend` with a file path or feed it standard input. The `--partial` option emits snapshot JSON lines. The `--ndjson` option reads one value per line. See the [strict parser reference](docs/strict-json.md) for limits, events, framing, extraction, and CLI exit codes.
 
 [Leia em português](README.pt-BR.md)

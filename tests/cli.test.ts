@@ -148,3 +148,72 @@ it('reports usage and file errors and supports help', async () => {
     stderr: [expect.stringContaining('ENOENT')],
   });
 });
+
+it('runs the built CLI with repair and writes diagnostics to stderr', () => {
+  const result = spawnSync(process.execPath, [cli, '--repair'], {
+    input: "Answer: {ready: ['ok', True,]",
+    timeout: 5_000,
+    maxBuffer: 64 * 1024,
+    encoding: 'utf8',
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.status).toBe(0);
+  expect(result.stdout).toBe('{"ready":["ok",true]}\n');
+  const diagnostics: unknown[] = result.stderr
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as unknown);
+  expect(diagnostics).toEqual([
+    {
+      kind: 'prose',
+      offset: 0,
+      message: 'Ignored text outside the JSON payload',
+    },
+    { kind: 'unquoted-key', offset: 9, message: 'Quoted an object key' },
+    { kind: 'quotes', offset: 17, message: 'Normalized a string delimiter' },
+    { kind: 'literal', offset: 23, message: 'Normalized a non-JSON literal' },
+    { kind: 'trailing-comma', offset: 27, message: 'Removed a trailing comma' },
+    { kind: 'truncated', offset: 29, message: 'Closed an unfinished object' },
+  ]);
+});
+
+it('combines repair with NDJSON and partial output', async () => {
+  expect(
+    await run(
+      ['--repair', '--ndjson', '--partial'],
+      '{a:True,}\n',
+      "['one']\n",
+    ),
+  ).toMatchObject({
+    status: 0,
+    stdout: [
+      '{"value":{"a":true},"completed":["","/a"],"inProgress":[]}',
+      '{"value":["one"],"completed":["","/0"],"inProgress":[]}',
+    ],
+    stderr: [
+      expect.stringContaining('"kind":"unquoted-key"'),
+      expect.stringContaining('"kind":"literal"'),
+      expect.stringContaining('"kind":"trailing-comma"'),
+      expect.stringContaining('"kind":"quotes"'),
+    ],
+  });
+  expect(await run(['--repair', '--ndjson'], '{a:1}\n', '{bad:')).toMatchObject(
+    {
+      status: 1,
+      stdout: ['{"a":1}'],
+      stderr: [
+        expect.stringContaining('"kind":"unquoted-key"'),
+        expect.stringContaining('"kind":"unquoted-key"'),
+        expect.stringContaining('Unexpected end of JSON input'),
+      ],
+    },
+  );
+  expect(await run(['--repair', '--partial'], '[True')).toMatchObject({
+    status: 0,
+    stdout: ['{"value":[true],"completed":["","/0"],"inProgress":[]}'],
+    stderr: [
+      expect.stringContaining('"kind":"literal"'),
+      expect.stringContaining('"kind":"truncated"'),
+    ],
+  });
+});

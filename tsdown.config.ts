@@ -5,6 +5,7 @@ export default [
     target: 'es2022',
     format: ['esm', 'cjs'],
     dts: true,
+    minify: { mangle: false },
   },
   {
     entry: ['src/cli.ts'],

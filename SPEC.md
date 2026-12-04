@@ -26,6 +26,12 @@ Opt-in tolerant parsing that records every repair as a diagnostic `{kind, offset
 - truncated input: close open strings, arrays and objects at end of stream, and mark the result `truncated`.
 Every repair heuristic is documented with its ambiguity and has tests. Differential tests against the `jsonrepair` package as an oracle where semantics overlap; every divergence is listed in `docs/divergences.md` with the reason.
 
+Set `mode: 'repair'` on `createParser` or `extractJson`. The result contains `value`, `diagnostics`, and `truncated`. Each edit also emits a `diagnostic` event with the original UTF-16 offset. Framing remains explicit because callers decide whether to receive one value or a sequence. An explicitly framed record boundary is valid input and needs no repair diagnostic.
+
+Single and concatenated repair buffer the bounded source until `end()` because a later eligible Markdown fence takes precedence. NDJSON buffers and repairs each line as it arrives, and only attempts truncation closing for an unterminated final record. The same parsing limits and UTF-8 validation apply to repair, including original text discarded as prose. Payload selection tries one region to keep work linear and avoid silently replacing an invalid candidate with a later one.
+
+The default literal policy maps `True` and `False` to booleans and `None`, `undefined`, `NaN`, and `Infinity` to null. Callers can select string preservation or rejection. Invalid string escapes preserve original backslashes so repairs do not discard possible data. Truncation adds delimiters and rejects input that would require guessing a missing value. These choices and their ambiguities are documented in `docs/repair.md`.
+
 ## Schemas
 
 - Built-in JSON Schema validator for a documented subset of draft 2020-12: type, enum, const, properties, required, additionalProperties, items, prefixItems, minItems/maxItems, minLength/maxLength, pattern, minimum/maximum/exclusive*, multipleOf, anyOf/oneOf/allOf/not, $ref/$defs (local only), format (date-time, date, email, uri, uuid — documented strictness). Run the official JSON-Schema-Test-Suite (https://github.com/json-schema-org/JSON-Schema-Test-Suite) for every keyword in the subset; unsupported keywords are rejected loudly, never ignored.

@@ -1,7 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 
-const documents = ['README.md', 'README.pt-BR.md', 'docs/strict-json.md'];
+const documents = [
+  'README.md',
+  'README.pt-BR.md',
+  'docs/strict-json.md',
+  'docs/repair.md',
+];
 
 it.each(documents)('runs the JavaScript examples in %s', async (filename) => {
   const markdown = readFileSync(

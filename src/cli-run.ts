@@ -1,8 +1,14 @@
 import { createReadStream } from 'node:fs';
 import { createParser } from './index.js';
-import type { JsonValue, PartialSnapshot } from './index.js';
+import type {
+  JsonValue,
+  RepairOptions,
+  PartialSnapshot,
+  RepairDiagnostic,
+  RepairParserEvent,
+} from './index.js';
 
-const usage = 'Usage: jsonmend [--ndjson] [--partial] [file|-]';
+const usage = 'Usage: jsonmend [--repair] [--ndjson] [--partial] [file|-]';
 
 interface CliIO {
   readonly stdin: AsyncIterable<Uint8Array>;
@@ -14,6 +20,7 @@ export async function runCli(
   args: readonly string[],
   io: CliIO,
 ): Promise<number> {
+  let repair = false;
   let partial = false;
   let ndjson = false;
   let file: string | undefined;
@@ -24,7 +31,9 @@ export async function runCli(
       await io.stdout(usage);
       return 0;
     }
-    if (options && arg === '--partial') {
+    if (options && arg === '--repair') {
+      repair = true;
+    } else if (options && arg === '--partial') {
       partial = true;
     } else if (options && arg === '--ndjson') {
       ndjson = true;
@@ -42,20 +51,38 @@ export async function runCli(
   }
 
   let latest: PartialSnapshot | undefined;
+  let value: JsonValue | undefined;
   const committed: (JsonValue | PartialSnapshot)[] = [];
-  const parser = createParser({
-    framing: ndjson ? 'ndjson' : 'single',
-    partial: partial ? 'snapshot' : 'off',
-    onEvent(event) {
-      if (event.type === 'partial' && event.mode === 'snapshot') {
-        latest = event.snapshot;
-      } else if (ndjson && event.type === 'value') {
-        if (!partial) committed.push(event.value);
-        else if (latest) committed.push(latest);
-        latest = undefined;
-      }
-    },
-  });
+  const diagnostics: RepairDiagnostic[] = [];
+  const parserOptions: Pick<RepairOptions, 'framing' | 'partial' | 'onEvent'> =
+    {
+      framing: ndjson ? 'ndjson' : 'single',
+      partial: partial ? 'snapshot' : 'off',
+      onEvent(event: RepairParserEvent) {
+        if (event.type === 'diagnostic') {
+          diagnostics.push(event.diagnostic);
+        } else if (event.type === 'partial' && event.mode === 'snapshot') {
+          latest = event.snapshot;
+        } else if (event.type === 'value') {
+          if (!ndjson) {
+            value = event.value;
+            return;
+          }
+          if (!partial) committed.push(event.value);
+          else if (latest) committed.push(latest);
+          latest = undefined;
+        }
+      },
+    };
+  const parser = repair
+    ? createParser({ ...parserOptions, mode: 'repair' })
+    : createParser(parserOptions);
+
+  async function flushDiagnostics(): Promise<void> {
+    for (const diagnostic of diagnostics)
+      await io.stderr(JSON.stringify(diagnostic));
+    diagnostics.length = 0;
+  }
 
   async function flushRecords(): Promise<void> {
     for (const record of committed) await io.stdout(JSON.stringify(record));
@@ -78,11 +105,16 @@ export async function runCli(
         parser.write(chunk);
       } finally {
         await flushRecords();
+        await flushDiagnostics();
       }
       await flushSnapshot();
     }
-    const value = parser.end();
-    await flushRecords();
+    try {
+      parser.end();
+    } finally {
+      await flushRecords();
+      await flushDiagnostics();
+    }
     if (partial) await flushSnapshot();
     else if (!ndjson) await io.stdout(JSON.stringify(value));
     return 0;

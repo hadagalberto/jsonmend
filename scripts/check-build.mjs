@@ -29,5 +29,14 @@ for (const factory of [
   parser.write('42]');
   // Compare cross-realm result values using JSON text.
   assert.equal(JSON.stringify(parser.end()), '["a",42]');
+  const repair = factory({ mode: 'repair' });
+  repair.write('{ready:True,}');
+  const { value, diagnostics, truncated } = repair.end();
+  assert.equal(JSON.stringify(value), '{"ready":true}');
+  assert.equal(
+    JSON.stringify(diagnostics.map(({ kind }) => kind)),
+    '["unquoted-key","literal","trailing-comma"]',
+  );
+  assert.equal(truncated, false);
 }
 console.log('Core ESM gzip: ' + size + ' bytes (budget 8192)');

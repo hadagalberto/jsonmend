@@ -11,4 +11,11 @@ export type {
   ParserOptions,
   PartialSnapshot,
   PatchOperation,
+  RepairDiagnostic,
+  RepairDiagnosticKind,
+  RepairExtractOptions,
+  RepairOptions,
+  RepairParser,
+  RepairParserEvent,
+  RepairResult,
 } from './types.js';
