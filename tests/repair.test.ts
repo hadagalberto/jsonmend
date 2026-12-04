@@ -784,4 +784,7 @@ it('repairs every truncated prefix of valid JSON as documented and lists each js
     ),
     { numRuns: 200 },
   );
-});
+  // Every prefix of every case runs through both repairers. That takes about
+  // 2 s locally and over 6 s on the Windows CI runners with coverage, so the
+  // default 5 s timeout is raised. The number of runs is unchanged.
+}, 60_000);

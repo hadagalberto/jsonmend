@@ -272,4 +272,8 @@ it.each(Object.keys(shapes))(
         console.log(shape, mode, perUnit.map((x) => x.toFixed(1)).join(' '));
     }
   },
+  // Each case parses about 21,000 units one at a time in five modes under
+  // instrumentation. The timeout only guards against a hang; the bound is
+  // on counted work, never on wall-clock time.
+  60_000,
 );
