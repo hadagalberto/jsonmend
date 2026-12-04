@@ -1,1 +1,2 @@
 * text=auto eol=lf
+tests/fixtures/JSONTestSuite/test_parsing/** -text

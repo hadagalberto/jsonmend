@@ -12,6 +12,8 @@ LLMs emit JSON that arrives in chunks, is often wrapped in prose or markdown fen
 - Events: `value` (complete top-level value), `partial` (snapshot of the value so far, with paths of completed and in-progress nodes), `key`, `error` (position: offset, line, column). Snapshots are cheap: structural sharing, and an option to emit only changed paths (JSON Patch RFC 6902 style ops).
 - Limits: max depth, max string length, max number length, max total size — all configurable, with safe defaults.
 - Numbers: preserve exact source text on request (BigInt / decimal-string mode) so large integers and decimals are not rounded.
+- Strict-mode positions count UTF-16 units after decoding so equivalent text and byte streams report the same coordinates. Accept one leading BOM for interoperability. Follow JavaScript for duplicate names and escaped surrogate units to match the strict-mode differential oracle.
+- Emit the final value only after successful end-of-input validation so trailing data cannot invalidate a reported result. Partial events follow grammar boundaries so their order is independent of chunking. Snapshots render lazily and patches compute pointers on demand so callers can choose the cost of inspecting partial results. The O(n) bound covers parser work at fixed limits. Rendering requested output and native number conversion with increased number-length limits have separate costs.
 
 ## Repair mode
 

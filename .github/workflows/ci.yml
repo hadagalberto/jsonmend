@@ -1,0 +1,37 @@
+name: CI
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      NODE_OPTIONS: --throw-deprecation
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run test:built
+      - name: Smoke-test additional available runtimes
+        shell: bash
+        run: |
+          if command -v deno > /dev/null; then deno run scripts/runtime-smoke.mjs; fi
+          if command -v bun > /dev/null; then bun scripts/runtime-smoke.mjs; fi
+      - run: npm run publint
+      - run: npm run attw

@@ -1,0 +1,57 @@
+{
+  "name": "jsonmend",
+  "version": "0.1.0",
+  "description": "Incremental JSON parsing for streamed output",
+  "license": "MIT",
+  "repository": "github:hadagalberto/jsonmend",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./dist/index.cjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "bin": {
+    "jsonmend": "./dist/cli.mjs"
+  },
+  "files": [
+    "dist",
+    "README.pt-BR.md",
+    "docs"
+  ],
+  "scripts": {
+    "lint": "eslint --max-warnings=0 . && prettier --check --log-level=warn .",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && npm run test:built",
+    "test:built": "vitest run --coverage",
+    "build": "tsdown --fail-on-warn && node scripts/check-build.mjs",
+    "publint": "publint --strict",
+    "attw": "attw --pack ."
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.2",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.0.0",
+    "@vitest/coverage-v8": "^4.1.0",
+    "eslint": "^10.16.0",
+    "fast-check": "^4.0.0",
+    "prettier": "^3.6.0",
+    "publint": "^0.3.0",
+    "tsdown": "^0.20.3",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.46.0",
+    "vitest": "^4.1.0"
+  }
+}

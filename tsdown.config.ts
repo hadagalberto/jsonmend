@@ -1,0 +1,16 @@
+export default [
+  {
+    entry: ['src/index.ts'],
+    platform: 'neutral',
+    target: 'es2022',
+    format: ['esm', 'cjs'],
+    dts: true,
+  },
+  {
+    entry: ['src/cli.ts'],
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    dts: false,
+  },
+];
