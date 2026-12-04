@@ -473,32 +473,21 @@ export interface Validation {
   readonly valid: WeakMap<object, WeakSet<Rule>>;
 }
 
+// Validation recurses once per nesting level, so it is one function with
+// plain loops: every extra frame per level lowers the depth that fits on the
+// stack. The only successful exit is the final return.
 export function validateRule(
   rule: Rule,
   value: JsonValue,
   path: string,
   context?: Validation,
 ): SchemaIssue | undefined {
-  if (!context || value === null || typeof value !== 'object')
-    return validateOnce(rule, value, path, context);
-  context.work++;
-  let valid = context.valid.get(value);
-  if (valid?.has(rule)) return undefined;
-  const problem = validateOnce(rule, value, path, context);
-  if (!problem) {
-    if (!valid) context.valid.set(value, (valid = new WeakSet()));
-    valid.add(rule);
+  const container =
+    context && value !== null && typeof value === 'object' ? value : undefined;
+  if (context) {
+    context.work++;
+    if (container && context.valid.get(container)?.has(rule)) return undefined;
   }
-  return problem;
-}
-
-function validateOnce(
-  rule: Rule,
-  value: JsonValue,
-  path: string,
-  context: Validation | undefined,
-): SchemaIssue | undefined {
-  if (context) context.work++;
   if (rule.rejected) return issue(path, 'false');
   const valueKind = kind(value);
   if (
@@ -579,18 +568,27 @@ function validateOnce(
     const problem = validateRule(child, value, path, context);
     if (problem) return problem;
   }
-  if (
-    rule.anyOf &&
-    !rule.anyOf.some((child) => !validateRule(child, value, path, context))
-  )
-    return issue(path, 'anyOf');
-  if (
-    rule.oneOf &&
-    rule.oneOf.filter((child) => !validateRule(child, value, path, context))
-      .length !== 1
-  )
-    return issue(path, 'oneOf');
+  if (rule.anyOf) {
+    let matched = false;
+    for (const child of rule.anyOf)
+      if (!validateRule(child, value, path, context)) {
+        matched = true;
+        break;
+      }
+    if (!matched) return issue(path, 'anyOf');
+  }
+  if (rule.oneOf) {
+    let matched = 0;
+    for (const child of rule.oneOf)
+      if (!validateRule(child, value, path, context)) matched++;
+    if (matched !== 1) return issue(path, 'oneOf');
+  }
   if (rule.not && !validateRule(rule.not, value, path, context))
     return issue(path, 'not');
+  if (context && container) {
+    let valid = context.valid.get(container);
+    if (!valid) context.valid.set(container, (valid = new WeakSet()));
+    valid.add(rule);
+  }
   return undefined;
 }

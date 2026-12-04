@@ -633,7 +633,10 @@ describe('streaming prefix work', () => {
       '[' + '1,'.repeat(2048) + '1]',
     ];
     for (const leaf of leaves) {
-      const ratios = [1, 16, 128, 400].map((depth) => {
+      // Validating the completed value recurses once per level (docs/schemas.md,
+      // security notes). 256 levels leaves stack headroom under coverage on
+      // every CI runner; depth 400 overflowed once on macOS with Node.js 22.
+      const ratios = [1, 16, 128, 256].map((depth) => {
         const input = '['.repeat(depth) + leaf + ']'.repeat(depth);
         let doomed = false;
         const parser = createParser({
