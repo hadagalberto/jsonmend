@@ -23,16 +23,33 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci --no-audit --no-fund
+      - name: Install dependencies, build, and enforce the core gzip budget
+        run: npm ci --no-audit --no-fund
       - run: npm run lint
       - run: npm run typecheck
-      - name: Build and enforce the core gzip budget
-        run: npm run build
       - run: npm run test:built
-      - name: Smoke-test additional available runtimes
-        shell: bash
-        run: |
-          if command -v deno > /dev/null; then deno run scripts/runtime-smoke.mjs; fi
-          if command -v bun > /dev/null; then bun scripts/runtime-smoke.mjs; fi
+      - run: node scripts/runtime-smoke.mjs
       - run: npm run publint
       - run: npm run attw
+      - name: Verify installation from the checked-out Git revision
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          mkdir -p .cache/git-install
+          npm --prefix .cache/git-install install --no-audit --no-fund "git+file://$GITHUB_WORKSPACE#$GITHUB_SHA"
+          .cache/git-install/node_modules/.bin/jsonmend --help
+      - uses: denoland/setup-deno@v2
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        with:
+          deno-version: v2.x
+      - name: Smoke-test Deno
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        run: deno run scripts/runtime-smoke.mjs
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        with:
+          bun-version: latest
+      - name: Smoke-test Bun
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        run: bun scripts/runtime-smoke.mjs

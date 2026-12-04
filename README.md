@@ -1,37 +1,62 @@
 # jsonmend
 
-jsonmend parses strict JSON incrementally from text or UTF-8 bytes. It reports partial snapshots or changed paths, preserves exact number spellings, and reads NDJSON and concatenated values.
+jsonmend incrementally parses JSON from text or UTF-8 byte chunks. Use it to preview streaming output, repair common syntax mistakes in LLM answers, or detect when a stream can no longer satisfy a schema. The library and CLI have zero runtime dependencies.
 
-Clone this repository, run `npm ci`, then run `npm run build` with a current release of Node.js 22 or 24. To use the built library in another project, install it from the local checkout. The build includes the ESM and CommonJS entry points, TypeScript declarations, and the `jsonmend` CLI.
+[Leia em português](README.pt-BR.md)
+
+## Install from Git
+
+Use a current patch release of Node.js 22 or 24 to build from source. In your project, run `npm install git+https://github.com/hadagalberto/jsonmend.git`. Append `#` and a commit SHA to the URL to pin a revision. npm builds the package from source during installation.
+
+To build from a checkout, run `git clone https://github.com/hadagalberto/jsonmend.git`, enter the checkout, and run `npm ci` to install development dependencies and build. Run `npm pack` to create a local tarball and install it with `npm install` followed by its path from your project. This also works when your project disables dependency lifecycle scripts. The package includes ESM, CommonJS, TypeScript declarations, and the Node.js CLI.
+
+## Read a stream
 
 ```js
 import assert from 'node:assert/strict';
 import { createParser } from 'jsonmend';
 
+// The integer exceeds JavaScript's safe range. Its exact decimal spelling is the input token.
 const parser = createParser({ numberMode: 'string' });
 parser.write('{"total":');
 parser.write(new TextEncoder().encode('9007199254740993}'));
-
 assert.deepEqual(parser.end(), { total: '9007199254740993' });
 ```
 
-Use `extractJson` to read a JSON payload from an answer wrapped in prose or a Markdown fence.
+Pass `partial: 'snapshot'` or `partial: 'patch'` with an `onEvent` handler to receive previews. Set `framing: 'ndjson'` or `framing: 'concatenated'` to read several records.
+
+## Extract and repair JSON
 
 ```js
 import assert from 'node:assert/strict';
-import { extractJson } from 'jsonmend';
+import { extractJson, JsonParseError } from 'jsonmend';
 
-assert.deepEqual(extractJson('Result: {"ready":[true]}'), { ready: [true] });
+const input = "Result: {status: 'ready',}";
+// RFC 8259 §4 requires quoted keys and a member after each comma.
+// https://www.rfc-editor.org/rfc/rfc8259.html#section-4
+assert.throws(() => extractJson(input), JsonParseError);
+
+// Quote the key and string with double quotes, remove the trailing comma,
+// and parse the object without the introductory prose.
+const result = extractJson(input, { mode: 'repair' });
+assert.deepEqual(result.value, { status: 'ready' });
+assert.equal(result.truncated, false);
+assert.deepEqual(
+  result.diagnostics.map(({ kind }) => kind),
+  ['prose', 'unquoted-key', 'quotes', 'trailing-comma'],
+);
 ```
 
-Opt in with createParser({ mode: 'repair' }) or jsonmend --repair to fix common LLM output and get source-positioned diagnostics. See the [repair reference](docs/repair.md) for the supported edits and literal policies.
+## CLI
 
-Compile a draft 2020-12 subset schema with `jsonmend/schema` to validate each streamed record, detect prefixes that cannot become valid, or opt in to numeric coercion. The [schema reference](docs/schemas.md) shows how to validate the final value with Zod through Standard Schema. The adapter also supports Valibot.
+After installation, use `npm exec -- jsonmend --help` to see the options. The CLI reads a file path or standard input. Use `--repair` for tolerant parsing, `--schema` with a schema file to validate records, `--ndjson` for one record per line, and `--partial` for snapshot JSON lines. See the [CLI exit codes and output formats](docs/strict-json.md#cli).
 
-Use [`jsonmend/llm`](docs/llm.md) to assemble function arguments and read partial snapshots from OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages streams.
+## Reference
 
-Use `jsonmend` with a file path or feed it standard input. Pass `--schema s.json` to validate with a schema file. The `--partial` option emits snapshot JSON lines. The `--ndjson` option reads one value per line. See the [strict parser reference](docs/strict-json.md) for limits, events, framing, extraction, and CLI exit codes.
+- [API reference](docs/api.md) for `jsonmend`, `jsonmend/schema`, and `jsonmend/llm`.
+- [Strict parsing and extraction](docs/strict-json.md) covers limits, events, and framing.
+- [Repair heuristics](docs/repair.md) and [differences from jsonrepair](docs/divergences.md).
+- [Schemas and prefix validity](docs/schemas.md) covers the draft 2020-12 subset, early rejection, numeric coercion, and Standard Schema.
+- [LLM tool calls](docs/llm.md) covers OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages.
 
-The [benchmarks](docs/benchmarks.md) report parsing throughput. CI checks the core entry point against an 8 KiB gzip budget.
-
-[Leia em português](README.pt-BR.md)
+The ESM build can be used in modern browsers, Deno, and Bun. See [runtime support](docs/api.md#runtime-support), the [8 KiB core gzip budget](docs/benchmarks.md), and the [changelog](CHANGELOG.md).

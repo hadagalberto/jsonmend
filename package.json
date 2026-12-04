@@ -59,7 +59,8 @@
   "files": [
     "dist",
     "README.pt-BR.md",
-    "docs"
+    "docs",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "lint": "eslint --max-warnings=0 . && prettier --check --log-level=warn .",
@@ -67,6 +68,7 @@
     "test": "npm run build && npm run test:built",
     "test:built": "vitest run --coverage",
     "build": "tsdown --fail-on-warn && node scripts/check-build.mjs",
+    "prepare": "npm run build 1>&2",
     "publint": "publint --strict",
     "attw": "attw --pack .",
     "benchmark": "npm run build && node scripts/benchmark.mjs"

@@ -15,7 +15,7 @@ When a limit is exceeded, parsing stops with `MAX_DEPTH`, `MAX_STRING_LENGTH`, `
 
 The default `numberMode: 'number'` has JavaScript number semantics, including rounding, negative zero, and overflow to infinity. `numberMode: 'string'` returns every number token as its exact source text. `numberMode: 'bigint'` converts plain integer tokens to BigInt, so negative zero becomes `0n`. It returns fractions and exponent forms as source strings.
 
-Duplicate object names use the last value. Keys such as `__proto__` are own data properties. Parsed objects and arrays are frozen.
+Duplicate object names use the last value. Keys such as `__proto__` are own data properties. Parsed objects and arrays are frozen. Applications that merge parsed values into other objects are responsible for how the merge handles special keys.
 
 ## Events
 
@@ -39,6 +39,9 @@ const parser = createParser({
 parser.write('{"ready":');
 parser.write('true}');
 assert.deepEqual(parser.end(), { ready: true });
+// The empty pointer targets the root. The second add creates its ready member.
+// https://www.rfc-editor.org/rfc/rfc6901.html#section-5
+// https://www.rfc-editor.org/rfc/rfc6902.html#section-4.1
 assert.deepEqual(changes, [
   { op: 'add', path: '', value: {} },
   { op: 'add', path: '/ready', value: true },
@@ -61,6 +64,8 @@ const parser = createParser({ framing: 'ndjson' });
 parser.write('{"ready":true}\r');
 parser.write('\n[1,2]\n');
 
+// NDJSON treats CRLF and LF as record delimiters.
+// https://github.com/ndjson/ndjson-spec#32-parsing
 assert.deepEqual(parser.end(), [{ ready: true }, [1, 2]]);
 ```
 

@@ -63,4 +63,4 @@ Coercion follows explicit numeric types through container schemas, local referen
 - Benchmarks (opt-in): MB/s for strict, repair and partial modes vs `JSON.parse` baseline and vs other partial-JSON libraries; results in docs.
 - CI (GitHub Actions): ubuntu, windows, macos × Node 22 and 24; lint, typecheck, tests, build, package checks.
 - Docs: README (en) + README.pt-BR.md, API reference, docs for repair heuristics, schemas/prefix validity, LLM helpers, divergences. Every README example executed by a test.
-- Install from git/source documented. Nothing is published to npm.
+- npm installs from a Git revision by building the package in its prepare lifecycle. A source checkout can also build and pack a local tarball. This keeps generated distribution files out of Git. Package distribution uses Git and local tarballs exclusively.

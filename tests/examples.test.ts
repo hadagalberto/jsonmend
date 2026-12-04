@@ -1,45 +1,54 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 
-const documents = [
-  'README.md',
-  'README.pt-BR.md',
-  'docs/strict-json.md',
-  'docs/repair.md',
-  'docs/schemas.md',
-  'docs/llm.md',
-];
+const root = fileURLToPath(new URL('../', import.meta.url));
+const guides = readdirSync(join(root, 'docs'), {
+  recursive: true,
+  withFileTypes: true,
+})
+  .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
+  .map((entry) => relative(root, join(entry.parentPath, entry.name)));
+const readmes = ['README.md', 'README.pt-BR.md'];
 
-it.each(documents)('runs the JavaScript examples in %s', async (filename) => {
-  const markdown = readFileSync(
-    new URL('../' + filename, import.meta.url),
-    'utf8',
-  );
+for (const filename of [
+  ...readmes,
+  'CHANGELOG.md',
+  'CONTRIBUTING.md',
+  ...guides,
+]) {
+  const markdown = readFileSync(join(root, filename), 'utf8');
   const examples = [
-    ...markdown.matchAll(/^\x60{3}js\r?\n([\s\S]*?)^\x60{3}$/gm),
+    ...markdown.matchAll(
+      /^ {0,3}(\x60{3,}|~{3,})([^\r\n]*)\r?\n([\s\S]*?)^ {0,3}\1[ \t]*$/gm,
+    ),
   ];
-  expect(examples).not.toHaveLength(0);
-  // Node's data URL modules need an absolute URL to resolve a package import.
-  const entry = new URL('../dist/index.js', import.meta.url).href;
-  for (const [, source] of examples) {
-    const schemaEntry = new URL('../dist/schema.js', import.meta.url).href;
-    const example = (source ?? '')
-      .replaceAll("from 'jsonmend'", 'from ' + JSON.stringify(entry))
-      .replaceAll(
-        "from 'jsonmend/schema'",
-        'from ' + JSON.stringify(schemaEntry),
-      )
-      .replaceAll(
-        "from 'jsonmend/llm'",
-        'from ' +
-          JSON.stringify(new URL('../dist/llm.js', import.meta.url).href),
-      )
-      .replaceAll(
-        "from 'zod'",
-        'from ' + JSON.stringify(import.meta.resolve('zod')),
-      );
-    const moduleUrl =
-      'data:text/javascript;base64,' + Buffer.from(example).toString('base64');
-    await import(/* @vite-ignore */ moduleUrl);
+  const fenceCount = [...markdown.matchAll(/^ {0,3}(?:\x60{3,}|~{3,})/gm)]
+    .length;
+  if (fenceCount !== 0 || readmes.includes(filename)) {
+    it(filename + ' has complete executable code fences', () => {
+      expect(examples.length).toBeGreaterThan(0);
+      expect(examples).toHaveLength(fenceCount / 2);
+      for (const [, , language] of examples) {
+        expect(language?.trim()).toBe('js');
+      }
+    });
   }
-});
+  for (const [index, [, , , source]] of examples.entries()) {
+    it('runs ' + filename + ' example ' + String(index + 1), async () => {
+      // Resolve package exports before importing the standalone data URL module.
+      const example = (source ?? '').replace(
+        /(\bfrom\s+)(['"])([^'"]+)\2/g,
+        (_match, from: string, _quote, specifier: string) =>
+          from + JSON.stringify(import.meta.resolve(specifier)),
+      );
+      const moduleUrl =
+        'data:text/javascript;base64,' +
+        Buffer.from(example).toString('base64') +
+        '#' +
+        encodeURIComponent(filename + ':' + String(index));
+      await import(/* @vite-ignore */ moduleUrl);
+    });
+  }
+}

@@ -26,6 +26,7 @@ const first = calls.write({
   sequence_number: 1,
   delta: '{"tiles":[3,',
 });
+// The comma has ended the first array item. The array is still open.
 assert.deepEqual(first[0].snapshot.value, { tiles: [3] });
 
 calls.write({
@@ -35,6 +36,7 @@ calls.write({
   sequence_number: 2,
   delta: '5]}',
 });
+// Joining the fragments produces the JSON text {"tiles":[3,5]}.
 assert.deepEqual(calls.end(), [
   { index: 0, id: 'item-example', value: { tiles: [3, 5] } },
 ]);

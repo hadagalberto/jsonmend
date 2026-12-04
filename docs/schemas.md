@@ -12,6 +12,8 @@ const schema = compileSchema({
   properties: { count: { type: 'integer', minimum: 1 } },
   additionalProperties: false,
 });
+// The minimum is inclusive, so 2 satisfies it and 0 does not.
+// https://json-schema.org/draft/2020-12/json-schema-validation#section-6.2.4
 assert.equal(schema.validate({ count: 2 }).valid, true);
 const invalid = schema.validate({ count: 0 });
 assert.equal(invalid.valid, false);
@@ -56,6 +58,7 @@ const parser = createParser({
 });
 
 parser.write('"x');
+// Neither allowed enum string starts with x, so no suffix can satisfy enum.
 assert.deepEqual(events, ['doomed']);
 parser.write('"');
 assert.throws(() => parser.end(), SchemaValidationError);
@@ -84,6 +87,7 @@ const parser = createParser({
   },
 });
 parser.write('"42"');
+// The decimal string 42 has an exact, safe JavaScript integer representation.
 assert.equal(parser.end(), 42);
 assert.equal(diagnostics.length, 1);
 assert.equal(diagnostics[0].from, '42');
@@ -105,6 +109,7 @@ import { z } from 'zod';
 const schema = z.object({ count: z.string().regex(/^\d+$/).transform(Number) });
 const parser = createParser();
 parser.write('{"count":"42"}');
+// The ASCII digits match the pattern, and Number converts them to the integer 42.
 assert.deepEqual(await validateStandard(schema, parser.end()), {
   value: { count: 42 },
 });
@@ -112,6 +117,6 @@ assert.deepEqual(await validateStandard(schema, parser.end()), {
 
 ## Known limitations
 
-Use plain, acyclic JSON data for schema definitions and standalone instances. The built-in validator works with finite JavaScript numbers. It rejects overflow to infinity, including inside unconstrained properties or items. Numeric values can already have been rounded by the time validation runs. Exact number modes cannot be combined with a schema on the parser.
+Use plain, acyclic JSON data for schema definitions and standalone instances. Create schema objects in the same JavaScript realm as the compiler, or use null-prototype objects. The built-in validator works with finite JavaScript numbers. It rejects overflow to infinity, including inside unconstrained properties or items. Numeric values can already have been rounded by the time validation runs. Exact number modes cannot be combined with a schema on the parser.
 
 Schemas and Standard Schema validators are application-supplied. Custom patterns can cause regular-expression denial of service. Validation has no independent depth, execution-time, or work budget, and deeply recursive or highly branching schemas can exhaust the stack or take substantial time. Built-in formats check syntax without verifying ownership, reachability, or deliverability. Vendor-supplied validation runs in the caller's process and has the privileges of the calling application.

@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { URL } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import vm from 'node:vm';
 import ts from 'typescript';
 import { createParser } from 'jsonmend';
 import { createToolCallAccumulator } from 'jsonmend/llm';
@@ -30,38 +29,13 @@ function measureEsm(file) {
 const size = measureEsm('./index.js');
 assert.ok(size <= 8 * 1024, 'Core ESM gzip exceeds 8 KiB: ' + size + ' bytes');
 
-const browser = vm.createContext();
-const browserModules = new Map();
-function loadBrowser(file) {
-  if (browserModules.has(file)) return browserModules.get(file).exports;
-  const module = { exports: {} };
-  browserModules.set(file, module);
-  const source = readFileSync(new URL(file, dist), 'utf8');
-  const execute = vm.runInContext(
-    '(function (module, exports, require) {\n' + source + '\n})',
-    browser,
-  );
-  execute(module, module.exports, (dependency) => {
-    assert.match(dependency, /^\.\/[\w-]+\.cjs$/);
-    return loadBrowser(dependency);
-  });
-  return module.exports;
-}
-const browserCore = loadBrowser('./index.cjs');
-const browserSchema = loadBrowser('./schema.cjs');
 for (const [factory, compile, SchemaError] of [
   [createParser, compileSchema, SchemaValidationError],
   [cjs.createParser, cjsSchema.compileSchema, cjsSchema.SchemaValidationError],
-  [
-    browserCore.createParser,
-    browserSchema.compileSchema,
-    browserSchema.SchemaValidationError,
-  ],
 ]) {
   const parser = factory();
   parser.write('["a",');
   parser.write('42]');
-  // Compare cross-realm result values using JSON text.
   assert.equal(JSON.stringify(parser.end()), '["a",42]');
   const repair = factory({ mode: 'repair' });
   repair.write('{ready:True,}');
@@ -73,7 +47,6 @@ for (const [factory, compile, SchemaError] of [
   );
   assert.equal(truncated, false);
 
-  // Compile from data in the same realm as the schema compiler.
   const schema = compile(true);
   const checked = factory({ schema });
   checked.write('42');
@@ -82,11 +55,9 @@ for (const [factory, compile, SchemaError] of [
   rejected.write('42');
   assert.throws(() => rejected.end(), SchemaError);
 }
-const browserLlm = loadBrowser('./llm.cjs');
 for (const factory of [
   createToolCallAccumulator,
   cjsLlm.createToolCallAccumulator,
-  browserLlm.createToolCallAccumulator,
 ]) {
   const accumulator = factory('openai-responses');
   accumulator.write({

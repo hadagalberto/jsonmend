@@ -10,6 +10,8 @@ const parser = createParser({ mode: 'repair', literalPolicy: 'string' });
 parser.write('Answer: {status: ');
 parser.write("['ready', None,]");
 
+// After the prose, quote status and ready, preserve None as text, and
+// remove the final comma. The open brace needs a closer after unit 32.
 const result = parser.end();
 assert.deepEqual(result.value, { status: ['ready', 'None'] });
 assert.equal(result.truncated, true);
