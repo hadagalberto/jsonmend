@@ -11,3 +11,4 @@
 - Accepted the annotation keywords `title`, `description`, `$comment`, `default`, `examples`, `deprecated`, `readOnly`, and `writeOnly` in schemas, so LLM tool schemas compile.
 - Fixed patch events that shared one frozen empty container, which an RFC 6902 applier could not extend.
 - Made streaming schema prefix checks independent of nesting depth and counted their work in `parser.operations`.
+- Made schema validation, coercion, and number checks iterative, so deeply nested values no longer overflow the call stack.
