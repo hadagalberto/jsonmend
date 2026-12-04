@@ -589,3 +589,69 @@ describe('Standard Schema v1', () => {
     ).rejects.toThrow(TypeError);
   });
 });
+
+describe('streaming prefix work', () => {
+  it.each([
+    // JSON Schema 2020-12 validation §6.1.2–6.1.3 and core §10.2.1.3: no
+    // string equals the number constants, and neither oneOf branch admits an array.
+    // https://json-schema.org/draft/2020-12/json-schema-validation#section-6.1
+    [{ const: 1 }, '"1"', 'const'],
+    [{ enum: [1, 2] }, '"1"', 'enum'],
+    [{ oneOf: [{ type: 'string' }, { type: 'null' }] }, '[]', 'oneOf'],
+    [{ items: { oneOf: [{ type: 'string' }, { const: 1 }] } }, '[[]]', 'oneOf'],
+  ])('rules out %j at the first token of %s', (definition, input, keyword) => {
+    const issues: string[] = [];
+    const parser = createParser({
+      schema: compileSchema(definition),
+      onEvent(event) {
+        if (event.type === 'doomed') issues.push(event.issue.keyword);
+      },
+    });
+    parser.write(input.slice(0, input.length === 4 ? 2 : 1));
+    expect(issues).toEqual([keyword]);
+  });
+
+  it('stays linear in the input regardless of nesting depth', () => {
+    // A recursive schema keeps constraints alive at every depth. Reasoning:
+    // each input unit, started value, comma, and completed child should cost a
+    // bounded number of rule evaluations determined by the schema, so the work
+    // per input unit must not grow with the number of enclosing arrays.
+    const schema = compileSchema({
+      $defs: {
+        node: {
+          anyOf: [
+            { type: 'array', items: { $ref: '#/$defs/node' } },
+            { type: 'string', maxLength: 1_000_000 },
+            { type: 'integer' },
+          ],
+        },
+      },
+      $ref: '#/$defs/node',
+    });
+    const leaves = [
+      '"' + 'a'.repeat(4096) + '"',
+      '[' + '1,'.repeat(2048) + '1]',
+    ];
+    for (const leaf of leaves) {
+      const ratios = [1, 16, 128, 400].map((depth) => {
+        const input = '['.repeat(depth) + leaf + ']'.repeat(depth);
+        let doomed = false;
+        const parser = createParser({
+          schema,
+          onEvent(event) {
+            if (event.type === 'doomed') doomed = true;
+          },
+        });
+        for (let i = 0; i < input.length; i += 7)
+          parser.write(input.slice(i, i + 7));
+        parser.end();
+        expect(doomed).toBe(false);
+        return parser.operations / input.length;
+      });
+      for (const ratio of ratios) {
+        expect(ratio).toBeLessThanOrEqual(64);
+        expect(ratio).toBeLessThanOrEqual(2 * (ratios[0] ?? 0));
+      }
+    }
+  });
+});

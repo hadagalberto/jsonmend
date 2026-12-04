@@ -223,7 +223,7 @@ class JsonParser {
   }
 
   get operations(): number {
-    return this.work;
+    return this.work + (this.prefix?.operations ?? 0);
   }
 
   write(chunk: string | Uint8Array): void {

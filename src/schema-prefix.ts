@@ -6,36 +6,8 @@ import {
   segment,
   validateRule,
 } from './schema-rules.js';
-import type { Kind, Rule, SchemaIssue } from './schema-rules.js';
+import type { Kind, Rule, SchemaIssue, Validation } from './schema-rules.js';
 import type { JsonValue } from './types.js';
-
-type Probe = (rule: Rule) => SchemaIssue | undefined;
-type Check = (probe: Probe) => SchemaIssue | undefined;
-
-function possible(
-  rule: Rule,
-  path: string,
-  probe: Probe,
-): SchemaIssue | undefined {
-  const failed = rule.rejected ? issue(path, 'false') : probe(rule);
-  if (failed) return failed;
-  for (const child of rule.same) {
-    const failedChild = possible(child, path, probe);
-    if (failedChild) return failedChild;
-  }
-  if (rule.anyOf?.every((child) => possible(child, path, probe)))
-    return issue(path, 'anyOf');
-  if (rule.oneOf?.every((child) => possible(child, path, probe)))
-    return issue(path, 'oneOf');
-  return undefined;
-}
-
-interface Frame {
-  readonly kind: Kind;
-  readonly path: string;
-  readonly check: Check;
-  count: number;
-}
 
 interface Matches {
   candidates: readonly string[];
@@ -83,59 +55,130 @@ class StringPrefix {
   }
 }
 
+// A rule applies at one instance location and stays viable until a fact about
+// that location rules it out. These facts cannot be undone: a token type, an
+// overlong string prefix, a forbidden key, a completed array item. A rule fails
+// when its own check fails, when an allOf or $ref conjunct fails, or when every
+// anyOf or every oneOf branch fails. An array rule also fails when the rule for
+// one of its items fails. Negation and branch interactions need the complete
+// value and are left to the record check.
+interface Frame {
+  readonly kind: Kind;
+  readonly path: string;
+  readonly rules: readonly Rule[];
+  readonly owners: ReadonlyMap<Rule, readonly Rule[]>;
+  readonly failed: Map<Rule, SchemaIssue>;
+  readonly strings: readonly Rule[];
+  // Maps an item rule to the enclosing array rules that use it at this index.
+  readonly items: ReadonlyMap<Rule, readonly Rule[]>;
+  readonly parent: Frame | undefined;
+  count: number;
+}
+
+function link(map: Map<Rule, Rule[]>, key: Rule, value: Rule): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
+
 export class SchemaPrefix {
   private readonly frames: Frame[] = [];
   private string: StringPrefix | undefined;
+  private readonly context: Validation = { work: 0, valid: new WeakMap() };
 
   constructor(
     private readonly root: Rule,
     private readonly coerce: boolean,
   ) {}
 
+  get operations(): number {
+    return this.context.work;
+  }
+
   start(token: Kind | boolean | null): SchemaIssue | undefined {
     const type = typeof token === 'string' ? token : kind(token);
     const parent = this.frames.at(-1);
     let path = '';
-    let check: Check;
-    if (parent?.kind === 'array') {
+    const seeds: Rule[] = [];
+    const items = new Map<Rule, Rule[]>();
+    let found: SchemaIssue | undefined;
+    if (!parent) {
+      seeds.push(this.root);
+    } else if (parent.kind === 'array') {
       const index = parent.count++;
       path = parent.path + '/' + String(index);
-      const childPath = path;
-      check = (probe) =>
-        parent.check((rule) => {
-          const capacity = this.capacity(rule, parent.path, index);
-          if (capacity) return capacity;
-          const child = itemRule(rule, index);
-          return child ? possible(child, childPath, probe) : undefined;
-        });
-    } else if (parent) {
-      // The last occurrence of an object key wins. A later member can replace
-      // its entire value, so no fact below this open object is irreversible.
-      check = () => undefined;
-    } else {
-      check = (probe) => possible(this.root, '', probe);
+      for (const rule of parent.rules) {
+        found ??= this.fail(
+          parent,
+          rule,
+          this.capacity(rule, parent.path, index),
+        );
+        const child = itemRule(rule, index);
+        if (child) {
+          seeds.push(child);
+          link(items, child, rule);
+        }
+      }
     }
-    this.frames.push({ kind: type, check, path, count: 0 });
+    // The last occurrence of an object key wins. A later member can replace
+    // its entire value, so members of an open object have no lasting facts.
+    const owners = new Map<Rule, Rule[]>();
+    const rules: Rule[] = [];
+    const seen = new Set<Rule>();
+    for (let rule = seeds.pop(); rule; rule = seeds.pop()) {
+      this.context.work++;
+      if (seen.has(rule)) continue;
+      seen.add(rule);
+      rules.push(rule);
+      for (const child of [
+        ...rule.same,
+        ...(rule.anyOf ?? []),
+        ...(rule.oneOf ?? []),
+      ]) {
+        link(owners, child, rule);
+        seeds.push(child);
+      }
+    }
+    const frame: Frame = {
+      kind: type,
+      path,
+      rules,
+      owners,
+      failed: new Map(),
+      strings: rules.filter(
+        (rule) =>
+          type === 'string' &&
+          (rule.maxLength !== undefined || rule.constants || rule.enum),
+      ),
+      items,
+      parent: parent?.kind === 'array' ? parent : undefined,
+      count: 0,
+    };
+    this.frames.push(frame);
     if (type === 'string') this.string = new StringPrefix();
-    if (this.coerce && type === 'string') return undefined;
-    if (typeof token !== 'string')
-      return check((rule) => validateRule(rule, token, path));
-    return check((rule) => {
-      if (
+    for (const rule of rules) {
+      this.context.work++;
+      let problem: SchemaIssue | undefined;
+      if (rule.rejected) problem = issue(path, 'false');
+      else if (typeof token !== 'string')
+        problem = validateRule(rule, token, path, this.context);
+      else if (this.coerce && type === 'string') problem = undefined;
+      else if (
         rule.types &&
         !rule.types.includes(type) &&
         !(type === 'number' && rule.types.includes('integer'))
       )
-        return issue(path, 'type');
-      if (
+        problem = issue(path, 'type');
+      else if (
         rule.constants &&
         !rule.constants.some((entry) => kind(entry) === type)
       )
-        return issue(path, 'const');
-      if (rule.enum && !rule.enum.some((entry) => kind(entry) === type))
-        return issue(path, 'enum');
-      return undefined;
-    });
+        problem = issue(path, 'const');
+      else if (rule.enum && !rule.enum.some((entry) => kind(entry) === type))
+        problem = issue(path, 'enum');
+      found ??= this.fail(frame, rule, problem);
+    }
+    return found;
   }
 
   unit(unit: string): SchemaIssue | undefined {
@@ -143,31 +186,95 @@ export class SchemaPrefix {
     const prefix = this.string;
     if (this.coerce || !frame || !prefix) return undefined;
     prefix.append(unit);
-    return frame.check((rule) => prefix.check(rule, frame.path));
+    let found: SchemaIssue | undefined;
+    for (const rule of frame.strings) {
+      this.context.work++;
+      if (!frame.failed.has(rule))
+        found ??= this.fail(frame, rule, prefix.check(rule, frame.path));
+    }
+    return found;
   }
 
   key(key: string): SchemaIssue | undefined {
     const frame = this.frames.at(-1);
-    return frame?.check((rule) =>
-      propertyRule(rule, key)?.rejected
-        ? issue(
+    if (!frame) return undefined;
+    let found: SchemaIssue | undefined;
+    for (const rule of frame.rules) {
+      this.context.work++;
+      if (propertyRule(rule, key)?.rejected)
+        found ??= this.fail(
+          frame,
+          rule,
+          issue(
             frame.path + segment(key),
             rule.fields?.has(key) ? 'false' : 'additionalProperties',
-          )
-        : undefined,
-    );
+          ),
+        );
+    }
+    return found;
   }
 
   comma(): SchemaIssue | undefined {
     const frame = this.frames.at(-1);
-    return frame?.check((rule) => this.capacity(rule, frame.path, frame.count));
+    if (!frame) return undefined;
+    let found: SchemaIssue | undefined;
+    for (const rule of frame.rules)
+      found ??= this.fail(
+        frame,
+        rule,
+        this.capacity(rule, frame.path, frame.count),
+      );
+    return found;
   }
 
   complete(value: JsonValue): SchemaIssue | undefined {
     this.string = undefined;
     const frame = this.frames.pop();
     if (this.coerce || !frame || this.frames.length === 0) return undefined;
-    return frame.check((rule) => validateRule(rule, value, frame.path));
+    let found: SchemaIssue | undefined;
+    for (const rule of frame.rules) {
+      if (!frame.failed.has(rule))
+        found ??= this.fail(
+          frame,
+          rule,
+          validateRule(rule, value, frame.path, this.context),
+        );
+    }
+    return found;
+  }
+
+  // Records a ruled-out rule and propagates the consequence to the rules that
+  // contain it, up through enclosing arrays. A rule fails at most once per
+  // frame, so the work per frame is bounded by the size of the schema rather
+  // than by the nesting depth. Returns an issue once the root schema fails.
+  private fail(
+    frame: Frame,
+    rule: Rule,
+    problem: SchemaIssue | undefined,
+  ): SchemaIssue | undefined {
+    if (!problem) return undefined;
+    const pending: [Frame, Rule, SchemaIssue][] = [[frame, rule, problem]];
+    for (const [current, failed, reason] of pending) {
+      this.context.work++;
+      if (current.failed.has(failed)) continue;
+      current.failed.set(failed, reason);
+      if (current === this.frames[0] && failed === this.root) return reason;
+      const gone = (branches: readonly Rule[] | undefined) =>
+        branches?.includes(failed) === true &&
+        branches.every((branch) => current.failed.has(branch));
+      for (const owner of current.owners.get(failed) ?? []) {
+        this.context.work++;
+        if (owner.same.includes(failed)) pending.push([current, owner, reason]);
+        else if (gone(owner.anyOf))
+          pending.push([current, owner, issue(current.path, 'anyOf')]);
+        else if (gone(owner.oneOf))
+          pending.push([current, owner, issue(current.path, 'oneOf')]);
+      }
+      if (current.parent)
+        for (const owner of current.items.get(failed) ?? [])
+          pending.push([current.parent, owner, reason]);
+    }
+    return undefined;
   }
 
   private capacity(
@@ -175,6 +282,7 @@ export class SchemaPrefix {
     path: string,
     index: number,
   ): SchemaIssue | undefined {
+    this.context.work++;
     if (rule.maxItems !== undefined && index >= rule.maxItems)
       return issue(path, 'maxItems');
     const child = itemRule(rule, index);

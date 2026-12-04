@@ -445,11 +445,40 @@ export function checkNumbers(
   return undefined;
 }
 
+// Streaming checks validate deeply frozen parser values. A record of valid
+// (rule, container) pairs lets an enclosing container reuse its children's
+// results instead of revalidating each subtree at every enclosing close.
+export interface Validation {
+  work: number;
+  readonly valid: WeakMap<object, WeakSet<Rule>>;
+}
+
 export function validateRule(
   rule: Rule,
   value: JsonValue,
   path: string,
+  context?: Validation,
 ): SchemaIssue | undefined {
+  if (!context || value === null || typeof value !== 'object')
+    return validateOnce(rule, value, path, context);
+  context.work++;
+  let valid = context.valid.get(value);
+  if (valid?.has(rule)) return undefined;
+  const problem = validateOnce(rule, value, path, context);
+  if (!problem) {
+    if (!valid) context.valid.set(value, (valid = new WeakSet()));
+    valid.add(rule);
+  }
+  return problem;
+}
+
+function validateOnce(
+  rule: Rule,
+  value: JsonValue,
+  path: string,
+  context: Validation | undefined,
+): SchemaIssue | undefined {
+  if (context) context.work++;
   if (rule.rejected) return issue(path, 'false');
   const valueKind = kind(value);
   if (
@@ -506,7 +535,7 @@ export function validateRule(
       const child = itemRule(rule, index);
       if (!child) continue;
       const childPath = path + '/' + String(index);
-      const problem = validateRule(child, entry, childPath);
+      const problem = validateRule(child, entry, childPath, context);
       if (problem)
         return child.rejected && child === rule.items
           ? issue(childPath, 'items')
@@ -519,7 +548,7 @@ export function validateRule(
       const child = propertyRule(rule, key);
       if (!child) continue;
       const childPath = path + segment(key);
-      const problem = validateRule(child, entry, childPath);
+      const problem = validateRule(child, entry, childPath, context);
       if (problem)
         return child.rejected && child === rule.additional
           ? issue(childPath, 'additionalProperties')
@@ -527,20 +556,21 @@ export function validateRule(
     }
   }
   for (const child of rule.same) {
-    const problem = validateRule(child, value, path);
+    const problem = validateRule(child, value, path, context);
     if (problem) return problem;
   }
   if (
     rule.anyOf &&
-    !rule.anyOf.some((child) => !validateRule(child, value, path))
+    !rule.anyOf.some((child) => !validateRule(child, value, path, context))
   )
     return issue(path, 'anyOf');
   if (
     rule.oneOf &&
-    rule.oneOf.filter((child) => !validateRule(child, value, path)).length !== 1
+    rule.oneOf.filter((child) => !validateRule(child, value, path, context))
+      .length !== 1
   )
     return issue(path, 'oneOf');
-  if (rule.not && !validateRule(rule.not, value, path))
+  if (rule.not && !validateRule(rule.not, value, path, context))
     return issue(path, 'not');
   return undefined;
 }
