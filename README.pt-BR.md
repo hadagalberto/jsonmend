@@ -15,6 +15,6 @@ parser.write('true]');
 assert.deepEqual(parser.end(), ['exemplo', true]);
 ```
 
-O comando `jsonmend` lê um arquivo ou a entrada padrão. Consulte a [referência do parser estrito](docs/strict-json.md) para conhecer os limites, os eventos e os códigos de erro.
+O comando `jsonmend` lê um arquivo ou a entrada padrão. Use `--ndjson` para ler um valor por linha e `--partial` para emitir resultados parciais. A função `extractJson` extrai dados JSON de respostas com texto ou blocos Markdown. Consulte a [referência do parser estrito](docs/strict-json.md) para conhecer os limites, os eventos, os modos de leitura e os códigos de erro.
 
 [Read in English](README.md)

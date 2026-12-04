@@ -1,6 +1,6 @@
 # Strict parser
 
-`createParser(options?)` returns a synchronous parser for one JSON text. Call `write(chunk)` with strings or UTF-8 byte arrays and call `end()` to validate and return the result. Text may split between UTF-16 surrogate units. Byte chunks may split anywhere. A nonempty string chunk can follow byte chunks at a UTF-8 character boundary.
+`createParser(options?)` returns a synchronous parser that reads one JSON text by default. Call `write(chunk)` with strings or UTF-8 byte arrays and call `end()` to validate and return the result. Text may split between UTF-16 surrogate units. Byte chunks may split anywhere. A nonempty string chunk can follow byte chunks at a UTF-8 character boundary.
 
 A `JsonParseError` has a `code`, a zero-based UTF-16 `offset`, and one-based `line` and `column`. CR, LF, and CRLF each end a line. For an invalid or truncated UTF-8 sequence, the location denotes the start of the sequence in the decoded source. An unexpected end of JSON points just after the last source unit. The first parse error is emitted once and is thrown on later calls. After a successful `end()`, a repeated `end()` returns the same result.
 
@@ -19,7 +19,7 @@ Duplicate object names use the last value. Keys such as `__proto__` are own data
 
 ## Events
 
-Provide `onEvent(event)` for synchronous notifications. A `key` event includes a decoded member name and a JSON Pointer `path`. A `value` event fires after successful `end()`, when trailing data can no longer invalidate the result. An `error` event contains the parse error. Calling `write()` or `end()` inside an event handler throws a TypeError. An uncaught handler exception aborts parsing.
+Provide `onEvent(event)` for synchronous notifications. A `key` event includes a decoded member name and a JSON Pointer `path`. In single-value framing, a `value` event fires after successful `end()`, when trailing data can no longer invalidate the result. The other framing modes emit a `value` event at each record boundary. An `error` event contains the parse error. Calling `write()` or `end()` inside an event handler throws a TypeError. An uncaught handler exception aborts parsing.
 
 Set `partial: 'snapshot'` or `partial: 'patch'` to also receive `partial` events when a value starts or completes. Both modes include the path and its status. Snapshots expose `value`, `completed`, and `inProgress` as lazy properties. Open containers appear as soon as they start. Scalars appear when complete. Open keys are reported through their containing object's path until the key is complete. A pending scalar for a duplicate name can temporarily share its path with the preceding completed value.
 
@@ -45,15 +45,42 @@ assert.deepEqual(changes, [
 ]);
 ```
 
+## Framing
+
+Set `framing: 'ndjson'` for [NDJSON](https://github.com/ndjson/ndjson-spec). Each record occupies one line. The parser accepts LF and CRLF, ignores empty and whitespace-only lines, and accepts a final record at EOF without a newline. A bare CR, a multiline JSON value, or a second value on one line produces a syntax error.
+
+Set `framing: 'concatenated'` for adjacent or whitespace-separated JSON values. The parser emits strings, literals, and containers when they close. A number ends at whitespace, EOF, or an adjacent value beginning with `{`, `[`, `"`, `-`, `t`, `f`, or `n`. For example, `12-3` yields the numbers 12 and -3, `123` yields one number, and `01` is invalid. Concatenated input requires at least one value.
+
+Both modes emit a `value` event for every validated record and retain those values in the frozen array returned by `end()`. A syntax error in a later record leaves earlier `value` events valid. Partial and key paths are relative to the current record. Initialize a fresh patch target after each `value` event. Positions and `maxTotalSize` apply to the entire stream.
+
+```js
+import assert from 'node:assert/strict';
+import { createParser } from 'jsonmend';
+
+const parser = createParser({ framing: 'ndjson' });
+parser.write('{"ready":true}\r');
+parser.write('\n[1,2]\n');
+
+assert.deepEqual(parser.end(), [{ ready: true }, [1, 2]]);
+```
+
+## Extracting a payload
+
+`extractJson(text, options?)` accepts a full string and returns one JSON value. It selects the first line-delimited backtick fence with the `json` label (case-insensitive) or with no label. A fence starts with at least three backticks and closes with a line containing at least as many backticks. The selected fence must close and contain a single strict JSON value.
+
+In unfenced text, standalone scalars are supported. The first opening brace or bracket in prose starts the selected object or array, and extraction stops at the matching close. A source that starts and ends with double quotes after trimming JSON whitespace is treated as a standalone quoted value, allowing brackets within the string.
+
+The helper uses these rules even when a bracket belongs to prose or an earlier fenced block contains an example. An invalid selected candidate raises `JsonParseError` even if a later candidate would parse. Use a single JSON fence when the answer contains several candidates or a scalar mixed with prose. Pass the same parsing limits and `numberMode` as for `createParser`. `maxTotalSize` covers the entire input, including prose and fences, and error coordinates refer to the original string.
+
 ## Work bound
 
 Input is consumed once, and a number delimiter also enters the surrounding grammar. Each token unit is stored and copied at most once, each input byte goes through bounded decoder state, and each container is opened and closed once. The operation counter covers decoding, grammar transitions, token accumulation and copying, member insertion, closing containers, and event creation. Tests bound the counter for inputs that grow in length, width and depth. The parser does not recursively descend through the JavaScript call stack.
 
-The linear bound covers parser work for fixed limits. It excludes event consumer work, optional rendering of snapshots and pointer strings, and the JavaScript engine's native number conversion costs when the number length limit is raised. Use exact string mode if you need to preserve numeric spelling and avoid native numeric conversion. Repeatedly reading or serializing growing snapshots can produce quadratic output. The ESM core is about 4.7 KiB gzipped. The build enforces an 8 KiB gzip budget.
+The linear bound covers parser work for fixed limits. It excludes event consumer work, optional rendering of snapshots and pointer strings, and the JavaScript engine's native number conversion costs when the number length limit is raised. Use exact string mode if you need to preserve numeric spelling and avoid native numeric conversion. Repeatedly reading or serializing growing snapshots can produce quadratic output. The ESM core is about 5.6 KiB gzipped. The build enforces an 8 KiB gzip budget.
 
 ## CLI
 
-`jsonmend [--partial] [file|-]` reads UTF-8 from a file or, when omitted or specified as `-`, standard input. It writes one normalized JSON line after successful validation. With `--partial`, it writes the latest snapshot for each input chunk that produces a partial update and any final update at end of input. Partial lines may precede a parse error.
+`jsonmend [--ndjson] [--partial] [file|-]` reads UTF-8 from a file or, when omitted or specified as `-`, standard input. By default it writes one normalized JSON line after successful validation. With `--ndjson`, it writes each validated record as one JSON line. With `--partial`, it writes snapshot JSON lines for records completed within a chunk and the latest pending update in each chunk or at EOF. Partial lines may precede a parse error.
 
 Exit status is `0` on success, `1` on input, parse, or I/O failure, and `2` for incorrect arguments. The CLI uses JavaScript number normalization. In particular, decimal spellings can change and values that overflow to infinity serialize as `null`.
 

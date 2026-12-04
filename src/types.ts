@@ -57,7 +57,10 @@ export type ParserEvent =
       readonly operations: readonly PatchOperation[];
     });
 
+export type ParserFraming = 'single' | 'ndjson' | 'concatenated';
+
 export interface ParserOptions {
+  readonly framing?: ParserFraming;
   readonly maxDepth?: number;
   readonly maxStringLength?: number;
   readonly maxNumberLength?: number;
@@ -67,8 +70,17 @@ export interface ParserOptions {
   readonly onEvent?: (event: ParserEvent) => void;
 }
 
-export interface Parser {
+export interface Parser<Framing extends ParserFraming = 'single'> {
   readonly operations: number;
   write(chunk: string | Uint8Array): void;
-  end(): JsonValue;
+  end(): Framing extends 'single' ? JsonValue : readonly JsonValue[];
 }
+
+export type ExtractJsonOptions = Pick<
+  ParserOptions,
+  | 'maxDepth'
+  | 'maxStringLength'
+  | 'maxNumberLength'
+  | 'maxTotalSize'
+  | 'numberMode'
+>;

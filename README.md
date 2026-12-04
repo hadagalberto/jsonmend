@@ -1,6 +1,6 @@
 # jsonmend
 
-jsonmend parses strict JSON incrementally from text or UTF-8 bytes. It can report partial results before the stream ends and preserve exact number spellings.
+jsonmend parses strict JSON incrementally from text or UTF-8 bytes. It reports partial snapshots or changed paths, preserves exact number spellings, and reads NDJSON and concatenated values.
 
 Clone this repository, run `npm ci`, then run `npm run build` with a current release of Node.js 22 or 24. To use the built library in another project, install it from the local checkout. The build includes the ESM and CommonJS entry points, TypeScript declarations, and the `jsonmend` CLI.
 
@@ -15,6 +15,15 @@ parser.write(new TextEncoder().encode('9007199254740993}'));
 assert.deepEqual(parser.end(), { total: '9007199254740993' });
 ```
 
-Use `jsonmend` with a file path or feed it standard input. The `--partial` option emits snapshot JSON lines. See the [strict parser reference](docs/strict-json.md) for limits, events, error coordinates, CLI exit codes, and corpus decisions.
+Use `extractJson` to read a JSON payload from an answer wrapped in prose or a Markdown fence.
+
+```js
+import assert from 'node:assert/strict';
+import { extractJson } from 'jsonmend';
+
+assert.deepEqual(extractJson('Result: {"ready":[true]}'), { ready: [true] });
+```
+
+Use `jsonmend` with a file path or feed it standard input. The `--partial` option emits snapshot JSON lines. The `--ndjson` option reads one value per line. See the [strict parser reference](docs/strict-json.md) for limits, events, framing, extraction, and CLI exit codes.
 
 [Leia em português](README.pt-BR.md)

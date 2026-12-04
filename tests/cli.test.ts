@@ -41,6 +41,19 @@ it('runs the built package bin with a bounded subprocess', () => {
   expect(result.stdout).toBe('[1,null]\n');
 });
 
+it('runs the built package bin in NDJSON mode', () => {
+  const result = spawnSync(process.execPath, [cli, '--ndjson', '-'], {
+    input: '{"n":1}\r\n [false] \nnull',
+    timeout: 5_000,
+    maxBuffer: 64 * 1024,
+    encoding: 'utf8',
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.stderr).toBe('');
+  expect(result.status).toBe(0);
+  expect(result.stdout).toBe('{"n":1}\n[false]\nnull\n');
+});
+
 it('normalizes JSON from stdin and a file', async () => {
   const source = ' { "x" : [ true, null, -3 ] } ';
   // Independent normalization from built-in JSON.parse and JSON.stringify.
@@ -70,6 +83,37 @@ it('writes snapshot JSON lines for each input chunk and at EOF when needed', asy
     { completed: [], inProgress: [''] },
     { value: 42, completed: [''], inProgress: [] },
   ]);
+});
+
+it('normalizes NDJSON and preserves completed lines before a later parse error', async () => {
+  expect(await run(['--ndjson'], '{"x": 1}\r', '\n\ntrue\n42')).toEqual({
+    status: 0,
+    stdout: ['{"x":1}', 'true', '42'],
+    stderr: [],
+  });
+  expect(await run(['--ndjson'], '{}\n[1,]\n[]\n')).toEqual({
+    status: 1,
+    stdout: ['{}'],
+    stderr: [expect.stringContaining('line 2, column 4')],
+  });
+  expect(await run(['--ndjson'], '\r\n')).toEqual({
+    status: 0,
+    stdout: [],
+    stderr: [],
+  });
+});
+
+it('prints each NDJSON record snapshot even when multiple records share one chunk', async () => {
+  expect(await run(['--ndjson', '--partial'], '{}\n[true]\r', '\n4')).toEqual({
+    status: 0,
+    stdout: [
+      '{"value":{},"completed":[""],"inProgress":[]}',
+      '{"value":[true],"completed":["","/0"],"inProgress":[]}',
+      '{"completed":[],"inProgress":[""]}',
+      '{"value":4,"completed":[""],"inProgress":[]}',
+    ],
+    stderr: [],
+  });
 });
 
 it('reports malformed JSON and UTF-8 on stderr', async () => {

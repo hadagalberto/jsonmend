@@ -13,12 +13,13 @@ LLMs emit JSON that arrives in chunks, is often wrapped in prose or markdown fen
 - Limits: max depth, max string length, max number length, max total size — all configurable, with safe defaults.
 - Numbers: preserve exact source text on request (BigInt / decimal-string mode) so large integers and decimals are not rounded.
 - Strict-mode positions count UTF-16 units after decoding so equivalent text and byte streams report the same coordinates. Accept one leading BOM for interoperability. Follow JavaScript for duplicate names and escaped surrogate units to match the strict-mode differential oracle.
-- Emit the final value only after successful end-of-input validation so trailing data cannot invalidate a reported result. Partial events follow grammar boundaries so their order is independent of chunking. Snapshots render lazily and patches compute pointers on demand so callers can choose the cost of inspecting partial results. The O(n) bound covers parser work at fixed limits. Rendering requested output and native number conversion with increased number-length limits have separate costs.
+- Single-value framing emits the final value after successful end-of-input validation. Opt-in `ndjson` and `concatenated` framing emit each validated record at its boundary and return the ordered values from `end()`. Framing preserves strict JSON grammar within each record, resets event paths at each root, and keeps positions and limits relative to the stream. NDJSON uses LF or CRLF, accepts an unterminated final record, and ignores blank lines. Concatenated framing consumes numbers maximally so adjacent digits stay together and leading zeroes remain invalid.
+- Partial events follow grammar boundaries so their order is independent of chunking. Snapshots render lazily and patches compute pointers on demand so callers can choose the cost of inspecting partial results. The O(n) bound covers parser work at fixed limits. Rendering requested output and native number conversion with increased number-length limits have separate costs.
 
 ## Repair mode
 
 Opt-in tolerant parsing that records every repair as a diagnostic `{kind, offset, message}`:
-- prose before/after the JSON, markdown code fences (```json … ```), multiple JSON values in one stream (NDJSON or concatenated);
+- prose before/after the JSON, markdown code fences, and multiple JSON values in one stream. Extraction and framing already expose these capabilities for strict JSON payloads. Repair mode will additionally record diagnostics and allow repaired payloads.
 - trailing commas, missing commas between values where unambiguous, comments (`//`, `/* */`, `#`);
 - single-quoted and smart-quoted strings, unquoted keys, unescaped control characters/newlines inside strings, invalid escapes;
 - Python/JS literals (`True`, `False`, `None`, `undefined`, `NaN`, `Infinity`) with a configurable policy;
@@ -35,7 +36,7 @@ Every repair heuristic is documented with its ambiguity and has tests. Different
 ## LLM helpers
 
 - Accumulate tool-call argument deltas from OpenAI Chat Completions (`tool_calls[].function.arguments` deltas), OpenAI Responses (`response.function_call_arguments.delta`) and Anthropic Messages (`input_json_delta` / `partial_json`) streams, per tool-call index/id, with partial snapshots. Fixtures are hand-written from each provider's official API reference (cite the doc pages); no network, no SDK required at runtime.
-- `extractJson(text)` — find and parse the JSON payload in a full LLM answer.
+- `extractJson(text, options?)` finds a strict JSON payload in a full LLM answer. It prefers the first labeled JSON or unlabelled backtick fence. Without a fence, it parses a standalone scalar or takes the first object or array beginning in the text. Fenced content must contain exactly one JSON text. Extraction reports source-relative coordinates and applies the size limit to the entire answer. Candidate selection is deterministic and parses a single selected region to avoid unbounded retries on ambiguous prose.
 
 ## CLI
 

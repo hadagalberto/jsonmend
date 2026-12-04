@@ -1,12 +1,15 @@
+import { findJsonFence } from './payload.js';
 import { Container, pointer, setMember, snapshot } from './snapshot.js';
 import type { Path, ViewNode } from './snapshot.js';
 import { JsonParseError } from './types.js';
 import type {
+  ExtractJsonOptions,
   JsonScalar,
   JsonValue,
   ParseErrorCode,
   Parser,
   ParserEvent,
+  ParserFraming,
   ParserOptions,
   PatchOperation,
 } from './types.js';
@@ -97,6 +100,8 @@ function digit(char: string): boolean {
   return char >= '0' && char <= '9';
 }
 
+const nonDigitValueStarts = new Set(['[', '{', '"', '-', 't', 'f', 'n']);
+
 function hexDigit(char: string): number {
   const code = char.charCodeAt(0);
   if (code >= 0x30 && code <= 0x39) return code - 0x30;
@@ -134,14 +139,14 @@ function nextNumberState(
   return undefined;
 }
 
-class StrictParser implements Parser {
+class StrictParser implements Parser<ParserFraming> {
   private readonly depthLimit: number;
   private readonly stringLimit: number;
   private readonly numberLimit: number;
   private readonly totalLimit: number;
   private readonly numberMode: NonNullable<ParserOptions['numberMode']>;
   private readonly partialMode: NonNullable<ParserOptions['partial']>;
-  private readonly onEvent: ParserOptions['onEvent'];
+  private readonly records: JsonValue[] | undefined;
 
   private readonly stack: Frame[] = [];
   private token: Token | undefined;
@@ -154,17 +159,22 @@ class StrictParser implements Parser {
   private line = 1;
   private column = 1;
   private afterCR = false;
+  private pendingRecordCR = false;
 
   private remainingBytes = 0;
   private codePoint = 0;
   private minByte = 0x80;
   private maxByte = 0xbf;
 
-  private ended = false;
+  private result: JsonValue | undefined;
   private emitting = false;
   private failure: { readonly cause: unknown } | undefined;
 
-  constructor(options: ParserOptions) {
+  constructor(
+    options: ParserOptions,
+    private readonly framing: ParserFraming = 'single',
+    private readonly onEvent?: ParserOptions['onEvent'],
+  ) {
     this.depthLimit = limit(options.maxDepth, 512, 'maxDepth');
     this.stringLimit = limit(
       options.maxStringLength,
@@ -174,8 +184,8 @@ class StrictParser implements Parser {
     this.numberLimit = limit(options.maxNumberLength, 1024, 'maxNumberLength');
     this.totalLimit = limit(options.maxTotalSize, 8_388_608, 'maxTotalSize');
     this.numberMode = options.numberMode ?? 'number';
-    this.partialMode = options.onEvent ? (options.partial ?? 'off') : 'off';
-    this.onEvent = options.onEvent;
+    this.partialMode = onEvent ? (options.partial ?? 'off') : 'off';
+    this.records = framing === 'single' ? undefined : [];
   }
 
   get operations(): number {
@@ -184,7 +194,8 @@ class StrictParser implements Parser {
 
   write(chunk: string | Uint8Array): void {
     this.checkActive();
-    if (this.ended) throw new TypeError('Cannot write after end()');
+    if (this.result !== undefined)
+      throw new TypeError('Cannot write after end()');
     if (typeof chunk === 'string') {
       if (chunk.length > 0 && this.remainingBytes > 0) {
         this.fail(
@@ -206,20 +217,70 @@ class StrictParser implements Parser {
 
   end(): JsonValue {
     this.checkActive();
-    if (this.ended) {
-      // A successful end always has a root, including when that root is null.
-      return this.root as JsonValue;
-    }
+    if (this.result !== undefined) return this.result;
+    if (this.pendingRecordCR) this.fail('Expected LF after CR in NDJSON');
     if (this.remainingBytes > 0)
       this.fail('Incomplete UTF-8 sequence', 'INVALID_UTF8');
+    this.finishValue();
+    const value = this.root;
+    if (this.records) {
+      if (value !== undefined) this.commitRecord(value);
+      if (this.framing === 'concatenated' && this.records.length === 0) {
+        this.fail('Unexpected end of JSON input');
+      }
+      this.work += this.records.length;
+      this.result = Object.freeze(this.records);
+    } else {
+      if (value === undefined) this.fail('Unexpected end of JSON input');
+      this.result = value;
+      this.view = undefined;
+      this.emit({ type: 'value', value });
+    }
+    return this.result;
+  }
+
+  extract(text: string): JsonValue {
+    if (text.length > this.totalLimit) {
+      this.skipText(text, this.totalLimit);
+      this.fail('Maximum input size exceeded', 'MAX_TOTAL_SIZE');
+    }
+
+    const fence = findJsonFence(text);
+    if (fence && fence.end === undefined) {
+      this.skipText(text, text.length);
+      this.fail('Missing closing JSON fence');
+    }
+
+    // Quoted documents may themselves contain brackets and braces.
+    const quoted =
+      /^\ufeff?[ \t\r\n]*"/.test(text) && /"[ \t\r\n]*$/.test(text);
+    const opener = !fence && !quoted ? text.search(/[[{]/) : -1;
+    this.skipText(text, fence?.start ?? Math.max(0, opener));
+    const end = fence?.end ?? text.length;
+    while (this.offset < end) {
+      this.consume(text.charAt(this.offset));
+      if (opener >= 0 && this.stack.length === 0) break;
+    }
+    return this.end();
+  }
+
+  private skipText(text: string, end: number): void {
+    while (this.offset < end) this.advance(text.charAt(this.offset));
+  }
+
+  private finishValue(): void {
     if (this.token?.kind === 'number') this.finishNumber(this.token);
-    if (this.token || this.stack.length > 0 || this.root === undefined) {
+    if (this.token || this.stack.length > 0) {
       this.fail('Unexpected end of JSON input');
     }
-    this.ended = true;
+  }
+
+  private commitRecord(value: JsonValue): void {
+    this.work++;
+    this.records?.push(value);
+    this.root = undefined;
     this.view = undefined;
-    this.emit({ type: 'value', value: this.root });
-    return this.root;
+    this.emit({ type: 'value', value });
   }
 
   private checkActive(): void {
@@ -260,6 +321,7 @@ class StrictParser implements Parser {
   private countInput(): void {
     this.work++;
     if (this.size >= this.totalLimit) {
+      if (this.pendingRecordCR) this.advance('\r');
       this.fail('Maximum input size exceeded', 'MAX_TOTAL_SIZE');
     }
     this.size++;
@@ -267,6 +329,9 @@ class StrictParser implements Parser {
 
   private decodeByte(byte: number): void {
     this.work++;
+    if (this.pendingRecordCR && byte !== 0x0a) {
+      this.fail('Expected LF after CR in NDJSON');
+    }
     if (this.remainingBytes > 0) {
       if (byte < this.minByte || byte > this.maxByte) {
         this.fail('Invalid UTF-8 continuation byte', 'INVALID_UTF8');
@@ -307,6 +372,37 @@ class StrictParser implements Parser {
 
   private consume(char: string): void {
     this.work++;
+    if (this.framing === 'ndjson') {
+      // Keep the CR position until LF arrives, even across a chunk boundary.
+      if (this.pendingRecordCR && char !== '\n') {
+        this.fail('Expected LF after CR in NDJSON');
+      }
+      if (char === '\r') {
+        this.pendingRecordCR = true;
+        return;
+      }
+      if (char === '\n') {
+        this.finishValue();
+        if (this.root !== undefined) this.commitRecord(this.root);
+        if (this.pendingRecordCR) this.advance('\r');
+        this.pendingRecordCR = false;
+        this.advance(char);
+        return;
+      }
+    }
+
+    this.consumeJson(char);
+    if (
+      this.framing === 'concatenated' &&
+      this.root !== undefined &&
+      this.stack.length === 0
+    ) {
+      this.commitRecord(this.root);
+    }
+    this.advance(char);
+  }
+
+  private consumeJson(char: string): void {
     const token = this.token;
     if (token?.kind === 'string') {
       this.consumeString(token, char);
@@ -321,16 +417,29 @@ class StrictParser implements Parser {
         if (next === 'dot' || next === 'exponent') token.integer = false;
         this.append(token, char);
       } else {
-        if (!whitespace(char) && char !== ',' && char !== ']' && char !== '}') {
+        const adjacentValue =
+          this.framing === 'concatenated' &&
+          this.stack.length === 0 &&
+          nonDigitValueStarts.has(char);
+        if (
+          !adjacentValue &&
+          !whitespace(char) &&
+          char !== ',' &&
+          char !== ']' &&
+          char !== '}'
+        ) {
           this.fail('Invalid number');
         }
-        this.finishNumber(token);
+        const value = this.finishNumber(token);
+        if (adjacentValue) this.commitRecord(value);
         this.consumeGrammar(char);
       }
     } else if (char !== '\ufeff' || this.offset !== 0) {
       this.consumeGrammar(char);
     }
+  }
 
+  private advance(char: string): void {
     this.offset++;
     if (char === '\r' || char === '\n') {
       if (char === '\r' || !this.afterCR) this.line++;
@@ -506,7 +615,7 @@ class StrictParser implements Parser {
     token.parts.push(char);
   }
 
-  private finishNumber(token: NumberToken): void {
+  private finishNumber(token: NumberToken): JsonScalar {
     if (
       token.state !== 'zero' &&
       token.state !== 'integer' &&
@@ -526,6 +635,7 @@ class StrictParser implements Parser {
       value = BigInt(source);
     }
     this.finishScalar(value);
+    return value;
   }
 
   private finishKey(key: string): void {
@@ -647,6 +757,19 @@ class StrictParser implements Parser {
   }
 }
 
-export function createParser(options: ParserOptions = {}): Parser {
-  return new StrictParser(options);
+export function createParser<Framing extends ParserFraming>(
+  options: ParserOptions & { readonly framing: Framing },
+): Parser<Framing>;
+export function createParser(options?: ParserOptions): Parser;
+export function createParser(
+  options: ParserOptions = {},
+): Parser<ParserFraming> {
+  return new StrictParser(options, options.framing, options.onEvent);
+}
+
+export function extractJson(
+  text: string,
+  options: ExtractJsonOptions = {},
+): JsonValue {
+  return new StrictParser(options).extract(text);
 }
