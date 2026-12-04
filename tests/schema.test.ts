@@ -4,6 +4,7 @@ import { describe, expect, expectTypeOf, it } from 'vitest';
 import { z } from 'zod';
 import { createParser } from '../src/index.js';
 import type {
+  JsonValue,
   ParserEvent,
   ParserFraming,
   RepairParserEvent,
@@ -633,10 +634,8 @@ describe('streaming prefix work', () => {
       '[' + '1,'.repeat(2048) + '1]',
     ];
     for (const leaf of leaves) {
-      // Validating the completed value recurses once per level (docs/schemas.md,
-      // security notes). 256 levels leaves stack headroom under coverage on
-      // every CI runner; depth 400 overflowed once on macOS with Node.js 22.
-      const ratios = [1, 16, 128, 256].map((depth) => {
+      // 511 enclosing arrays plus the array leaf reach the default maxDepth.
+      const ratios = [1, 16, 128, 256, 511].map((depth) => {
         const input = '['.repeat(depth) + leaf + ']'.repeat(depth);
         let doomed = false;
         const parser = createParser({
@@ -657,6 +656,150 @@ describe('streaming prefix work', () => {
       }
     }
   });
+});
+
+describe('deep values', () => {
+  // Validation, coercion and number checks keep their own stacks. Before they
+  // did, each nesting level used call-stack frames and about 625 levels of a
+  // recursive anyOf schema overflowed Node.js's default stack, so a document
+  // within the default maxDepth of 512 could throw RangeError under coverage
+  // or with a smaller stack. 100,000 levels needs far more than any default.
+  const depth = 100_000;
+  const leafPath = '/0'.repeat(depth);
+  const recursive = {
+    $defs: {
+      node: {
+        anyOf: [
+          { type: 'array', items: { $ref: '#/$defs/node' } },
+          { type: 'integer' },
+        ],
+      },
+    },
+    $ref: '#/$defs/node',
+  };
+  function nest(leaf: JsonValue, levels = depth): JsonValue {
+    let value = leaf;
+    for (let i = 0; i < levels; i++) value = [value];
+    return value;
+  }
+  // Deep equality in the test runner recurses, so compare the shape here.
+  function unwrap(value: JsonValue): [number, JsonValue] {
+    let levels = 0;
+    let current = value;
+    while (Array.isArray(current) && current.length === 1) {
+      current = (current as readonly JsonValue[])[0] as JsonValue;
+      levels++;
+    }
+    return [levels, current];
+  }
+
+  it('validates and rejects values nested 100,000 levels deep', () => {
+    const schema = compileSchema(recursive);
+    const value = nest(1);
+    const result = schema.validate(value);
+    expect(result.valid).toBe(true);
+    if (result.valid) expect(result.value).toBe(value);
+    expect(schema.validate(nest('x'))).toMatchObject({
+      valid: false,
+      issue: { path: '', keyword: 'anyOf' },
+    });
+    // Each applicator decides at its own level from the outcome below it.
+    const exclusive = compileSchema({
+      oneOf: [{ type: 'integer' }, { type: 'array', items: { $ref: '#' } }],
+    });
+    expect(exclusive.validate(nest(1)).valid).toBe(true);
+    expect(exclusive.validate(nest(1.5)).valid).toBe(false);
+    const negated = compileSchema({
+      not: { $ref: '#/$defs/n' },
+      $defs: {
+        n: {
+          anyOf: [
+            { type: 'string' },
+            { type: 'array', items: { $ref: '#/$defs/n' } },
+          ],
+        },
+      },
+    });
+    expect(negated.validate(nest(1)).valid).toBe(true);
+    expect(negated.validate(nest('s')).valid).toBe(false);
+  });
+
+  it('reports the deepest item and member issues at their exact locations', () => {
+    const members = compileSchema({
+      type: ['array', 'object'],
+      items: { $ref: '#' },
+      additionalProperties: false,
+    });
+    expect(members.validate(nest({ extra: true }))).toMatchObject({
+      valid: false,
+      issue: {
+        path: leafPath + '/extra',
+        keyword: 'additionalProperties',
+      },
+    });
+    const items = compileSchema({
+      $defs: {
+        a: {
+          type: 'array',
+          prefixItems: [{ $ref: '#/$defs/a' }],
+          items: false,
+        },
+      },
+      $ref: '#/$defs/a',
+    });
+    expect(items.validate(nest([[], 5], depth - 1))).toMatchObject({
+      valid: false,
+      issue: {
+        path: '/0'.repeat(depth - 1) + '/1',
+        keyword: 'items',
+      },
+    });
+  });
+
+  it('coerces and checks numbers 100,000 levels deep', () => {
+    const schema = compileSchema({
+      type: ['array', 'integer'],
+      items: { $ref: '#' },
+    });
+    const result = schema.validate(nest('7'), { coerce: true });
+    expect(result.valid).toBe(true);
+    if (result.valid) {
+      expect(unwrap(result.value)).toEqual([depth, 7]);
+      expect(Object.isFrozen(result.value)).toBe(true);
+      expect(result.diagnostics).toEqual([
+        { kind: 'coercion', path: leafPath, from: '7', to: 7 },
+      ]);
+    }
+    expect(schema.validate(nest(Number.NaN))).toMatchObject({
+      valid: false,
+      issue: { path: leafPath, keyword: 'number' },
+    });
+  });
+
+  it.each(['off', 'snapshot'] as const)(
+    'parses a value nested 20,000 levels deep with a schema and partial %s',
+    (partial) => {
+      const levels = 20_000;
+      const parser = createParser({
+        schema: compileSchema(recursive),
+        maxDepth: levels,
+        partial,
+        ...(partial === 'off' ? {} : { onEvent: () => undefined }),
+      });
+      parser.write('['.repeat(levels) + '1' + ']'.repeat(levels));
+      expect(unwrap(parser.end())).toEqual([levels, 1]);
+      const coercing = createParser({
+        schema: compileSchema({
+          type: ['array', 'integer'],
+          items: { $ref: '#' },
+        }),
+        coerce: true,
+        maxDepth: levels,
+      });
+      coercing.write('['.repeat(levels) + '"1"' + ']'.repeat(levels));
+      expect(unwrap(coercing.end())).toEqual([levels, 1]);
+    },
+  );
 });
 
 describe('prefix validity for generated schemas', () => {

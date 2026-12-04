@@ -451,15 +451,22 @@ export function checkNumbers(
   value: JsonValue,
   path: string,
 ): SchemaIssue | undefined {
-  if (
-    typeof value === 'bigint' ||
-    (typeof value === 'number' && !Number.isFinite(value))
-  )
-    return issue(path, 'number');
-  if (value !== null && typeof value === 'object') {
-    for (const [key, entry] of Object.entries<JsonValue>(value)) {
-      const invalid = checkNumbers(entry, path + segment(key));
-      if (invalid) return invalid;
+  // An explicit stack, so the depth checked is not bounded by the call stack.
+  // Members are pushed in reverse to visit them in document order.
+  const pending: (readonly [JsonValue, string])[] = [[value, path]];
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    const [current, at] = next;
+    if (
+      typeof current === 'bigint' ||
+      (typeof current === 'number' && !Number.isFinite(current))
+    )
+      return issue(at, 'number');
+    if (current !== null && typeof current === 'object') {
+      const members = Object.entries<JsonValue>(current);
+      for (let i = members.length - 1; i >= 0; i--) {
+        const [key, entry] = members[i] as [string, JsonValue];
+        pending.push([entry, at + segment(key)]);
+      }
     }
   }
   return undefined;
@@ -473,20 +480,49 @@ export interface Validation {
   readonly valid: WeakMap<object, WeakSet<Rule>>;
 }
 
-// Validation recurses once per nesting level, so it is one function with
-// plain loops: every extra frame per level lowers the depth that fits on the
-// stack. The only successful exit is the final return.
-export function validateRule(
+// Validation keeps its own stack of pending (rule, value) checks instead of
+// recursing, so the depth it handles is bounded by memory, not by the call
+// stack. Each check runs in this order and stops at its first issue: the
+// local keywords, the array items or object members in document order, then
+// the conjunct rules (`allOf` and `$ref`), `anyOf`, `oneOf`, and `not`.
+const memberStage = 0;
+const conjunctStage = 1;
+const anyOfStage = 2;
+const oneOfStage = 3;
+const notStage = 4;
+const doneStage = 5;
+
+class Check {
+  stage = memberStage;
+  index = 0;
+  matched = 0;
+  // Whether the check started a subschema check whose outcome it has not
+  // consumed yet, and for member checks, the rule and path of that member.
+  waiting = false;
+  child: Rule | undefined = undefined;
+  childPath = '';
+
+  constructor(
+    readonly rule: Rule,
+    readonly value: JsonValue,
+    readonly path: string,
+    readonly members: readonly (readonly [string, JsonValue])[] | undefined,
+  ) {}
+}
+
+// Runs the keywords that do not need a subschema result. Returns an issue,
+// null when the value already passes, or a Check for the remaining work.
+function begin(
   rule: Rule,
   value: JsonValue,
   path: string,
-  context?: Validation,
-): SchemaIssue | undefined {
+  context: Validation | undefined,
+): SchemaIssue | Check | null {
   const container =
-    context && value !== null && typeof value === 'object' ? value : undefined;
+    value !== null && typeof value === 'object' ? value : undefined;
   if (context) {
     context.work++;
-    if (container && context.valid.get(container)?.has(rule)) return undefined;
+    if (container && context.valid.get(container)?.has(rule)) return null;
   }
   if (rule.rejected) return issue(path, 'false');
   const valueKind = kind(value);
@@ -510,6 +546,7 @@ export function validateRule(
   if (rule.enum && !rule.enum.some((entry) => equal(entry, value)))
     return issue(path, 'enum');
 
+  let members: (readonly [string, JsonValue])[] | undefined;
   if (typeof value === 'number') {
     if (rule.minimum !== undefined && value < rule.minimum)
       return issue(path, 'minimum');
@@ -540,55 +577,148 @@ export function validateRule(
       return issue(path, 'minItems');
     if (rule.maxItems !== undefined && value.length > rule.maxItems)
       return issue(path, 'maxItems');
-    for (const [index, entry] of value.entries()) {
-      const child = itemRule(rule, index);
-      if (!child) continue;
-      const childPath = path + '/' + String(index);
-      const problem = validateRule(child, entry, childPath, context);
-      if (problem)
-        return child.rejected && child === rule.items
-          ? issue(childPath, 'items')
-          : problem;
-    }
   } else if (value !== null && typeof value === 'object') {
     if (rule.required?.some((key) => !Object.hasOwn(value, key)))
       return issue(path, 'required');
-    for (const [key, entry] of Object.entries(value)) {
-      const child = propertyRule(rule, key);
-      if (!child) continue;
-      const childPath = path + segment(key);
-      const problem = validateRule(child, entry, childPath, context);
-      if (problem)
-        return child.rejected && child === rule.additional
-          ? issue(childPath, 'additionalProperties')
-          : problem;
+    members = Object.entries(value);
+  }
+  if (
+    !container &&
+    rule.same.length === 0 &&
+    !rule.anyOf &&
+    !rule.oneOf &&
+    !rule.not
+  )
+    return null;
+  return new Check(rule, value, path, members);
+}
+
+// Consumes the outcome of the subschema check that `check` last started, then
+// starts its next one. Subschema checks that finish without work of their own
+// are consumed in the same loop. Returns a new Check to run first, or the
+// final outcome of `check`: an issue, or null when the value passes.
+function advance(
+  check: Check,
+  outcome: SchemaIssue | null,
+  context: Validation | undefined,
+): SchemaIssue | Check | null {
+  const { rule, value, path } = check;
+  let result = outcome;
+  for (;;) {
+    if (check.waiting) {
+      check.waiting = false;
+      if (check.stage === memberStage) {
+        const child = check.child;
+        if (result) {
+          if (child?.rejected && child === rule.items && !check.members)
+            return issue(check.childPath, 'items');
+          if (child?.rejected && child === rule.additional && check.members)
+            return issue(check.childPath, 'additionalProperties');
+          return result;
+        }
+      } else if (check.stage === conjunctStage) {
+        if (result) return result;
+      } else if (check.stage === anyOfStage) {
+        if (!result) {
+          check.stage = oneOfStage;
+          check.index = 0;
+        }
+      } else if (check.stage === oneOfStage) {
+        if (!result) check.matched++;
+      } else {
+        if (!result) return issue(path, 'not');
+        check.stage = doneStage;
+      }
+    }
+
+    let next: Rule | undefined;
+    let nextValue = value;
+    let nextPath = path;
+    if (check.stage === memberStage) {
+      const index = check.index++;
+      if (check.members) {
+        const member = check.members[index];
+        if (member) {
+          const [key, entry] = member;
+          next = propertyRule(rule, key);
+          nextValue = entry;
+          nextPath = path + segment(key);
+        } else check.stage = conjunctStage;
+      } else if (array(value) && index < value.length) {
+        next = itemRule(rule, index);
+        nextValue = value[index] as JsonValue;
+        nextPath = path + '/' + String(index);
+      } else check.stage = conjunctStage;
+      if (check.stage !== memberStage) check.index = 0;
+      else if (!next) continue;
+      check.child = next;
+      check.childPath = nextPath;
+    }
+    if (check.stage === conjunctStage) {
+      next = rule.same[check.index++];
+      if (!next) {
+        check.stage = anyOfStage;
+        check.index = 0;
+      }
+    }
+    if (check.stage === anyOfStage) {
+      if (rule.anyOf) {
+        next = rule.anyOf[check.index++];
+        if (!next) return issue(path, 'anyOf');
+      } else {
+        check.stage = oneOfStage;
+        check.index = 0;
+      }
+    }
+    if (check.stage === oneOfStage) {
+      if (rule.oneOf) {
+        next = rule.oneOf[check.index++];
+        if (!next) {
+          if (check.matched !== 1) return issue(path, 'oneOf');
+          check.stage = notStage;
+        }
+      } else check.stage = notStage;
+    }
+    if (check.stage === notStage) {
+      next = rule.not;
+      if (!next) check.stage = doneStage;
+    }
+    if (check.stage === doneStage) {
+      if (context && value !== null && typeof value === 'object') {
+        let valid = context.valid.get(value);
+        if (!valid) context.valid.set(value, (valid = new WeakSet()));
+        valid.add(rule);
+      }
+      return null;
+    }
+    if (!next) continue;
+
+    check.waiting = true;
+    const started = begin(next, nextValue, nextPath, context);
+    if (started instanceof Check) return started;
+    result = started;
+  }
+}
+
+export function validateRule(
+  rule: Rule,
+  value: JsonValue,
+  path: string,
+  context?: Validation,
+): SchemaIssue | undefined {
+  const first = begin(rule, value, path, context);
+  if (!(first instanceof Check)) return first ?? undefined;
+  const stack = [first];
+  let outcome: SchemaIssue | null = null;
+  for (let check = stack.at(-1); check; check = stack.at(-1)) {
+    const next = advance(check, outcome, context);
+    if (next instanceof Check) {
+      stack.push(next);
+      outcome = null;
+    } else {
+      stack.pop();
+      outcome = next;
     }
   }
-  for (const child of rule.same) {
-    const problem = validateRule(child, value, path, context);
-    if (problem) return problem;
-  }
-  if (rule.anyOf) {
-    let matched = false;
-    for (const child of rule.anyOf)
-      if (!validateRule(child, value, path, context)) {
-        matched = true;
-        break;
-      }
-    if (!matched) return issue(path, 'anyOf');
-  }
-  if (rule.oneOf) {
-    let matched = 0;
-    for (const child of rule.oneOf)
-      if (!validateRule(child, value, path, context)) matched++;
-    if (matched !== 1) return issue(path, 'oneOf');
-  }
-  if (rule.not && !validateRule(rule.not, value, path, context))
-    return issue(path, 'not');
-  if (context && container) {
-    let valid = context.valid.get(container);
-    if (!valid) context.valid.set(container, (valid = new WeakSet()));
-    valid.add(rule);
-  }
-  return undefined;
+  return outcome ?? undefined;
 }

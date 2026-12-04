@@ -70,12 +70,26 @@ function conjuncts(rules: readonly Rule[]): readonly Rule[] {
   return [...seen];
 }
 
-function coerce(
+// A container whose members are being coerced. `source` holds the original
+// members in document order and `results` their coerced values so far.
+class Pending {
+  readonly results: JsonValue[] = [];
+
+  constructor(
+    readonly original: JsonValue,
+    readonly rules: readonly Rule[],
+    readonly path: string,
+    readonly keys: readonly string[] | undefined,
+    readonly source: readonly JsonValue[],
+  ) {}
+}
+
+function visit(
   value: JsonValue,
   inherited: readonly Rule[],
   path: string,
   diagnostics: CoercionDiagnostic[],
-): JsonValue {
+): JsonValue | Pending {
   const rules = conjuncts(inherited);
   if (rules.length === 0) return value;
   if (typeof value === 'string') {
@@ -97,38 +111,66 @@ function coerce(
       return converted;
     }
   } else if (Array.isArray(value)) {
-    const array: readonly JsonValue[] = value;
-    const result = array.map((item, index) => {
-      const matching = rules
-        .map((rule) => itemRule(rule, index))
-        .filter((rule) => rule !== undefined);
-      return coerce(item, matching, path + '/' + String(index), diagnostics);
-    });
-    return result.some((item, i) => item !== array[i])
-      ? Object.freeze(result)
-      : value;
+    return new Pending(value, rules, path, undefined, value);
   } else if (value !== null && typeof value === 'object') {
     const entries = Object.entries<JsonValue>(value);
-    let changed = false;
-    for (const entry of entries) {
-      const [name, current] = entry;
-      const matching = rules
-        .map((rule) => propertyRule(rule, name))
-        .filter((rule) => rule !== undefined);
-      const converted = coerce(
-        current,
-        matching,
-        path + segment(name),
-        diagnostics,
-      );
-      if (converted !== current) {
-        changed = true;
-        entry[1] = converted;
-      }
-    }
-    if (changed) return Object.freeze(Object.fromEntries(entries));
+    return new Pending(
+      value,
+      rules,
+      path,
+      entries.map(([key]) => key),
+      entries.map(([, entry]) => entry),
+    );
   }
   return value;
+}
+
+// Coerces members depth first in document order with an explicit stack, so
+// the depth handled is not bounded by the call stack. A container is copied
+// and frozen only when one of its members changed.
+function coerce(
+  value: JsonValue,
+  inherited: readonly Rule[],
+  path: string,
+  diagnostics: CoercionDiagnostic[],
+): JsonValue {
+  const first = visit(value, inherited, path, diagnostics);
+  if (!(first instanceof Pending)) return first;
+  const stack = [first];
+  let done: JsonValue = value;
+  for (let top = stack.at(-1); top; top = stack.at(-1)) {
+    const index = top.results.length;
+    if (index < top.source.length) {
+      const key = top.keys?.[index];
+      const matching = top.rules
+        .map((rule) =>
+          key === undefined ? itemRule(rule, index) : propertyRule(rule, key),
+        )
+        .filter((rule) => rule !== undefined);
+      const next = visit(
+        top.source[index] as JsonValue,
+        matching,
+        top.path + (key === undefined ? '/' + String(index) : segment(key)),
+        diagnostics,
+      );
+      if (next instanceof Pending) stack.push(next);
+      else top.results.push(next);
+      continue;
+    }
+    stack.pop();
+    const { keys, results, source } = top;
+    done = results.some((item, i) => item !== source[i])
+      ? Object.freeze(
+          keys
+            ? Object.fromEntries(
+                keys.map((key, i) => [key, results[i] as JsonValue]),
+              )
+            : results,
+        )
+      : top.original;
+    stack.at(-1)?.results.push(done);
+  }
+  return done;
 }
 
 export function compileSchema(source: unknown): CompiledSchema {
