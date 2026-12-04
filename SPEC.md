@@ -1,0 +1,50 @@
+# jsonmend — streaming, repairing, schema-aware JSON for LLM output
+
+## Purpose
+
+LLMs emit JSON that arrives in chunks, is often wrapped in prose or markdown fences, may be truncated, and frequently violates the grammar (trailing commas, single quotes, Python literals, comments). Applications want partial results while the stream is still running and want to stop early when the output can no longer match the expected schema. `jsonmend` is a zero-dependency TypeScript library and CLI that does all of this with linear-time incremental parsing.
+
+## Strict streaming parser
+
+- RFC 8259 compliant in strict mode. Validate against the JSONTestSuite corpus (https://github.com/nst/JSONTestSuite): every `y_` file accepted with the same value as `JSON.parse`, every `n_` file rejected; document the decision for each `i_` file.
+- Incremental: `const p = createParser(options); p.write(chunk); p.end()`. Chunk boundaries may fall anywhere: inside strings, escapes, `\u` sequences, surrogate pairs, numbers, literals. Accepts `string` and `Uint8Array` (UTF-8, including multi-byte sequences split across chunks; invalid UTF-8 is an error in strict mode).
+- Total work is O(n) in input size regardless of chunking. No re-parsing of earlier input. Prove with an operation-count test, not wall-clock.
+- Events: `value` (complete top-level value), `partial` (snapshot of the value so far, with paths of completed and in-progress nodes), `key`, `error` (position: offset, line, column). Snapshots are cheap: structural sharing, and an option to emit only changed paths (JSON Patch RFC 6902 style ops).
+- Limits: max depth, max string length, max number length, max total size — all configurable, with safe defaults.
+- Numbers: preserve exact source text on request (BigInt / decimal-string mode) so large integers and decimals are not rounded.
+
+## Repair mode
+
+Opt-in tolerant parsing that records every repair as a diagnostic `{kind, offset, message}`:
+- prose before/after the JSON, markdown code fences (```json … ```), multiple JSON values in one stream (NDJSON or concatenated);
+- trailing commas, missing commas between values where unambiguous, comments (`//`, `/* */`, `#`);
+- single-quoted and smart-quoted strings, unquoted keys, unescaped control characters/newlines inside strings, invalid escapes;
+- Python/JS literals (`True`, `False`, `None`, `undefined`, `NaN`, `Infinity`) with a configurable policy;
+- truncated input: close open strings, arrays and objects at end of stream, and mark the result `truncated`.
+Every repair heuristic is documented with its ambiguity and has tests. Differential tests against the `jsonrepair` package as an oracle where semantics overlap; every divergence is listed in `docs/divergences.md` with the reason.
+
+## Schemas
+
+- Built-in JSON Schema validator for a documented subset of draft 2020-12: type, enum, const, properties, required, additionalProperties, items, prefixItems, minItems/maxItems, minLength/maxLength, pattern, minimum/maximum/exclusive*, multipleOf, anyOf/oneOf/allOf/not, $ref/$defs (local only), format (date-time, date, email, uri, uuid — documented strictness). Run the official JSON-Schema-Test-Suite (https://github.com/json-schema-org/JSON-Schema-Test-Suite) for every keyword in the subset; unsupported keywords are rejected loudly, never ignored.
+- Prefix validity: while streaming, decide whether the partial value can still become valid (e.g. a required key cannot appear after the object closed; a string already longer than maxLength; a number of the wrong type; an enum prefix that matches no member). Emit `doomed` as early as possible so callers can abort the LLM request. Must never report `doomed` for a prefix that has a valid completion (property-tested by generating valid documents and checking every prefix).
+- Standard Schema (https://standardschema.dev) adapter so Zod, Valibot and ArkType schemas validate the final value; tests use real Zod and Valibot as dev dependencies.
+- Optional schema-guided coercion (`"42"` → 42 when the schema says integer), reported as diagnostics.
+
+## LLM helpers
+
+- Accumulate tool-call argument deltas from OpenAI Chat Completions (`tool_calls[].function.arguments` deltas), OpenAI Responses (`response.function_call_arguments.delta`) and Anthropic Messages (`input_json_delta` / `partial_json`) streams, per tool-call index/id, with partial snapshots. Fixtures are hand-written from each provider's official API reference (cite the doc pages); no network, no SDK required at runtime.
+- `extractJson(text)` — find and parse the JSON payload in a full LLM answer.
+
+## CLI
+
+`jsonmend [--repair] [--schema s.json] [--ndjson] [--partial] [file|-]` — reads stdin or a file, writes normalised JSON (or JSON-lines of partial snapshots), prints diagnostics to stderr, exit codes documented.
+
+## Quality bar
+
+- TypeScript strict, zero runtime dependencies, ESM + CJS builds with correct `exports` and types (checked by publint and @arethetypeswrong/cli), tree-shakeable, size budget enforced in CI (core parser gzip size documented and bounded).
+- Runs in Node ≥ 22, modern browsers, Deno and Bun (smoke tests for Node and a browser-like environment; Deno/Bun smoke where available in CI).
+- Tests: vitest; fast-check property tests (any chunking yields the same events/value as one chunk; strict mode equals JSON.parse on valid JSON; never throws an unexpected exception type on random bytes); JSONTestSuite; JSON-Schema-Test-Suite; coverage ≥ 95 %.
+- Benchmarks (opt-in): MB/s for strict, repair and partial modes vs `JSON.parse` baseline and vs other partial-JSON libraries; results in docs.
+- CI (GitHub Actions): ubuntu, windows, macos × Node 22 and 24; lint, typecheck, tests, build, package checks.
+- Docs: README (en) + README.pt-BR.md, API reference, docs for repair heuristics, schemas/prefix validity, LLM helpers, divergences. Every README example executed by a test.
+- Install from git/source documented. Nothing is published to npm.
