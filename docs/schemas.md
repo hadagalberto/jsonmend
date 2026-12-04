@@ -31,6 +31,7 @@ assert.throws(() => compileSchema({ minProperties: 1 }), SchemaDefinitionError);
 - `anyOf`, `oneOf`, `allOf`, and `not`.
 - `$defs` and `$ref`. References resolve within the compiled document using URI-fragment JSON Pointers, including `#` for the root. Recursive references must descend into a child instance. The optional root `$schema` must be `https://json-schema.org/draft/2020-12/schema`.
 - `format` is a string assertion. Supported names are listed below.
+- The annotations `title`, `description`, `$comment`, `default`, `examples`, `deprecated`, `readOnly`, and `writeOnly`. Compilation checks their argument types (strings, booleans, an array for `examples`) and validation ignores them, as draft 2020-12 specifies ([validation section 9](https://json-schema.org/draft/2020-12/json-schema-validation#section-9); [core section 8.3](https://json-schema.org/draft/2020-12/json-schema-core#section-8.3) for `$comment`). Tool schemas written for LLM APIs usually carry `description`, so they compile unchanged.
 
 The tests vendor the relevant draft 2020-12 files from the [official JSON Schema Test Suite at revision 2196a531](https://github.com/json-schema-org/JSON-Schema-Test-Suite/tree/2196a531f341776adcf2e32601621d6db5c03c15/tests/draft2020-12). They use the upstream expected validity values, including the optional cases for each format, big numbers, float overflow, and ECMAScript regular expressions, and assert compilation errors for groups that require unsupported keywords or reference scopes.
 

@@ -22,9 +22,9 @@ it.each([
   [[], '', 'schema'],
   [{ $schema: 'https://json-schema.org/draft/2019-09/schema' }, '', '$schema'],
   [
-    { properties: { 'a/b~': { default: 'x' } } },
+    { properties: { 'a/b~': { minProperties: 1 } } },
     '/properties/a~1b~0',
-    'default',
+    'minProperties',
   ],
   [{ anyOf: [true, { contains: true }] }, '/anyOf/1', 'contains'],
   [
@@ -806,4 +806,62 @@ describe('prefix validity for generated schemas', () => {
       { numRuns: 400 },
     );
   });
+});
+
+describe('annotation keywords', () => {
+  // Draft 2020-12 meta-data vocabulary (validation §9) and core §8.3:
+  // annotations never change the validation result, and the meta-schemas
+  // require these argument types.
+  // https://json-schema.org/draft/2020-12/json-schema-validation#section-9
+  // https://json-schema.org/draft/2020-12/json-schema-core#section-8.3
+  it('compiles an LLM tool parameter schema with descriptions and defaults', () => {
+    const schema = compileSchema({
+      $comment: 'Synthetic tool definition',
+      title: 'lookup',
+      description: 'Look up a synthetic record',
+      type: 'object',
+      properties: {
+        city: { type: 'string', description: 'City name', examples: ['Oslo'] },
+        units: {
+          enum: ['metric', 'imperial'],
+          default: 'metric',
+          deprecated: false,
+          readOnly: false,
+          writeOnly: false,
+        },
+      },
+      required: ['city'],
+      additionalProperties: false,
+    });
+    expect(schema.validate({ city: 'Oslo' }).valid).toBe(true);
+    expect(schema.validate({ city: 3 }).valid).toBe(false);
+  });
+
+  it.each([
+    ['title', 1],
+    ['description', null],
+    ['$comment', []],
+    ['deprecated', 'yes'],
+    ['readOnly', 0],
+    ['writeOnly', {}],
+    ['examples', 'one'],
+    ['default', Number.NaN],
+  ])('rejects a malformed %s argument', (keyword, argument) => {
+    expect(() => compileSchema({ [keyword]: argument })).toThrow(
+      expect.objectContaining({ keyword }),
+    );
+  });
+
+  it.each(['#/default', '#/examples/0'])(
+    'does not treat an annotation value as a schema for %s',
+    (ref) => {
+      expect(() =>
+        compileSchema({
+          default: { type: 'string' },
+          examples: [{ type: 'string' }],
+          $ref: ref,
+        }),
+      ).toThrow(expect.objectContaining({ keyword: '$ref' }));
+    },
+  );
 });

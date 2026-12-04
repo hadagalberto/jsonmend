@@ -324,6 +324,26 @@ export function buildRules(source: unknown): Rule {
         case 'allOf':
           for (const child of list()) node.same.push(child);
           break;
+        // Annotations never affect validity (core §8.3 and §7.7, validation §9). Only
+        // their meta-schema argument types are checked. Their values are not
+        // subschemas, so references cannot point into them.
+        case '$comment':
+        case 'title':
+        case 'description':
+          if (typeof argument !== 'string') return fail('Expected a string');
+          break;
+        case 'deprecated':
+        case 'readOnly':
+        case 'writeOnly':
+          if (typeof argument !== 'boolean') return fail('Expected a boolean');
+          break;
+        case 'examples':
+          if (!isArray(argument)) return fail('Expected an array');
+          copyJson(argument, fail, active);
+          break;
+        case 'default':
+          copyJson(argument, fail, active);
+          break;
         default:
           fail('Unsupported keyword');
       }
