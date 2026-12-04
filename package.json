@@ -21,6 +21,23 @@
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
       }
+    },
+    "./schema": {
+      "import": {
+        "types": "./dist/schema.d.ts",
+        "default": "./dist/schema.js"
+      },
+      "require": {
+        "types": "./dist/schema.d.cts",
+        "default": "./dist/schema.cjs"
+      }
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "schema": [
+        "./dist/schema.d.ts"
+      ]
     }
   },
   "bin": {
@@ -53,6 +70,8 @@
     "tsdown": "^0.20.3",
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.46.0",
-    "vitest": "^4.1.0"
+    "valibot": "1.5.0",
+    "vitest": "^4.1.0",
+    "zod": "4.6.7"
   }
 }

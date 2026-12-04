@@ -39,6 +39,12 @@ The default literal policy maps `True` and `False` to booleans and `None`, `unde
 - Standard Schema (https://standardschema.dev) adapter so Zod, Valibot and ArkType schemas validate the final value; tests use real Zod and Valibot as dev dependencies.
 - Optional schema-guided coercion (`"42"` → 42 when the schema says integer), reported as diagnostics.
 
+Import schema compilation and the Standard Schema adapter from the optional `jsonmend/schema` entry point to keep the core parser within its gzip budget. The built-in validator asserts the documented formats and accepts the draft 2020-12 dialect URI at the root. Local references use JSON Pointers. Recursive references must make progress by descending into a child instance.
+
+A compiled schema validates each record before commit. Strict prefix detection uses facts that cannot change, so object-member checks account for the parser's last-key-wins semantics and numeric checks wait for the token boundary. Repair checks at commit time because the raw prefix can still be affected by payload selection and repairs. Standard Schema runs on the completed value through an async adapter so synchronous parser entry points also work with validators that return a promise.
+
+Coercion follows explicit numeric types through container schemas, local references and conjunctions. It requires a safe, lossless decimal round trip and commits diagnostics only when the full converted value validates. Partial snapshots continue to represent the parsed input. This avoids guessing between branches or applying edits that cannot satisfy the schema.
+
 ## LLM helpers
 
 - Accumulate tool-call argument deltas from OpenAI Chat Completions (`tool_calls[].function.arguments` deltas), OpenAI Responses (`response.function_call_arguments.delta`) and Anthropic Messages (`input_json_delta` / `partial_json`) streams, per tool-call index/id, with partial snapshots. Fixtures are hand-written from each provider's official API reference (cite the doc pages); no network, no SDK required at runtime.

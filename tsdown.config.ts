@@ -1,6 +1,6 @@
 export default [
   {
-    entry: ['src/index.ts'],
+    entry: { index: 'src/index.ts', schema: 'src/schema.ts' },
     platform: 'neutral',
     target: 'es2022',
     format: ['esm', 'cjs'],

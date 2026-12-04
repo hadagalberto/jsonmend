@@ -26,6 +26,8 @@ assert.deepEqual(extractJson('Result: {"ready":[true]}'), { ready: [true] });
 
 Opt in with createParser({ mode: 'repair' }) or jsonmend --repair to fix common LLM output and get source-positioned diagnostics. See the [repair reference](docs/repair.md) for the supported edits and literal policies.
 
+Compile a draft 2020-12 subset schema with `jsonmend/schema` to validate each streamed record, detect prefixes that cannot become valid, or opt in to numeric coercion. The [schema reference](docs/schemas.md) shows how to validate the final value with Zod through Standard Schema. The adapter also supports Valibot.
+
 Use `jsonmend` with a file path or feed it standard input. The `--partial` option emits snapshot JSON lines. The `--ndjson` option reads one value per line. See the [strict parser reference](docs/strict-json.md) for limits, events, framing, extraction, and CLI exit codes.
 
 [Leia em português](README.pt-BR.md)

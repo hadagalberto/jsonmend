@@ -6,6 +6,7 @@ const documents = [
   'README.pt-BR.md',
   'docs/strict-json.md',
   'docs/repair.md',
+  'docs/schemas.md',
 ];
 
 it.each(documents)('runs the JavaScript examples in %s', async (filename) => {
@@ -20,10 +21,17 @@ it.each(documents)('runs the JavaScript examples in %s', async (filename) => {
   // Node's data URL modules need an absolute URL to resolve a package import.
   const entry = new URL('../dist/index.js', import.meta.url).href;
   for (const [, source] of examples) {
-    const example = (source ?? '').replaceAll(
-      "from 'jsonmend'",
-      'from ' + JSON.stringify(entry),
-    );
+    const schemaEntry = new URL('../dist/schema.js', import.meta.url).href;
+    const example = (source ?? '')
+      .replaceAll("from 'jsonmend'", 'from ' + JSON.stringify(entry))
+      .replaceAll(
+        "from 'jsonmend/schema'",
+        'from ' + JSON.stringify(schemaEntry),
+      )
+      .replaceAll(
+        "from 'zod'",
+        'from ' + JSON.stringify(import.meta.resolve('zod')),
+      );
     const moduleUrl =
       'data:text/javascript;base64,' + Buffer.from(example).toString('base64');
     await import(/* @vite-ignore */ moduleUrl);

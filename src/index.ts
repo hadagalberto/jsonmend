@@ -6,6 +6,7 @@ export type {
   JsonValue,
   ParseErrorCode,
   Parser,
+  ParserCoercionDiagnostic,
   ParserEvent,
   ParserFraming,
   ParserOptions,

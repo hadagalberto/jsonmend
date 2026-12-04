@@ -6,23 +6,56 @@ import { URL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import vm from 'node:vm';
 import { createParser } from 'jsonmend';
+import { compileSchema, SchemaValidationError } from 'jsonmend/schema';
 
-const cjs = createRequire(import.meta.url)('jsonmend');
-const esm = readFileSync(new URL('../dist/index.js', import.meta.url));
-const size = gzipSync(esm).byteLength;
+const require = createRequire(import.meta.url);
+const cjs = require('jsonmend');
+const cjsSchema = require('jsonmend/schema');
+const dist = new URL('../dist/', import.meta.url);
+const measured = new Set();
+function measureEsm(file) {
+  if (measured.has(file)) return 0;
+  measured.add(file);
+  const source = readFileSync(new URL(file, dist), 'utf8');
+  let size = gzipSync(source).byteLength;
+  for (const [, dependency] of source.matchAll(
+    /\bfrom\s*["'\x60]([^"'\x60]+)["'\x60]/g,
+  )) {
+    assert.match(dependency, /^\.\/[\w-]+\.js$/);
+    size += measureEsm(dependency);
+  }
+  return size;
+}
+const size = measureEsm('./index.js');
 assert.ok(size <= 8 * 1024, 'Core ESM gzip exceeds 8 KiB: ' + size + ' bytes');
-const module = { exports: {} };
-vm.runInNewContext(
-  readFileSync(new URL('../dist/index.cjs', import.meta.url), 'utf8'),
-  {
-    module,
-    exports: module.exports,
-  },
-);
-for (const factory of [
-  createParser,
-  cjs.createParser,
-  module.exports.createParser,
+
+const browser = vm.createContext();
+const browserModules = new Map();
+function loadBrowser(file) {
+  if (browserModules.has(file)) return browserModules.get(file).exports;
+  const module = { exports: {} };
+  browserModules.set(file, module);
+  const source = readFileSync(new URL(file, dist), 'utf8');
+  const execute = vm.runInContext(
+    '(function (module, exports, require) {\n' + source + '\n})',
+    browser,
+  );
+  execute(module, module.exports, (dependency) => {
+    assert.match(dependency, /^\.\/[\w-]+\.cjs$/);
+    return loadBrowser(dependency);
+  });
+  return module.exports;
+}
+const browserCore = loadBrowser('./index.cjs');
+const browserSchema = loadBrowser('./schema.cjs');
+for (const [factory, compile, SchemaError] of [
+  [createParser, compileSchema, SchemaValidationError],
+  [cjs.createParser, cjsSchema.compileSchema, cjsSchema.SchemaValidationError],
+  [
+    browserCore.createParser,
+    browserSchema.compileSchema,
+    browserSchema.SchemaValidationError,
+  ],
 ]) {
   const parser = factory();
   parser.write('["a",');
@@ -38,5 +71,14 @@ for (const factory of [
     '["unquoted-key","literal","trailing-comma"]',
   );
   assert.equal(truncated, false);
+
+  // Compile from data in the same realm as the schema compiler.
+  const schema = compile(true);
+  const checked = factory({ schema });
+  checked.write('42');
+  assert.equal(checked.end(), 42);
+  const rejected = factory({ schema: compile(false) });
+  rejected.write('42');
+  assert.throws(() => rejected.end(), SchemaError);
 }
 console.log('Core ESM gzip: ' + size + ' bytes (budget 8192)');

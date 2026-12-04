@@ -1,9 +1,16 @@
+import type {
+  CoercionDiagnostic,
+  CompiledSchema,
+  SchemaIssue,
+} from './schema.js';
+
 export type JsonScalar = string | number | bigint | boolean | null;
 export type JsonValue =
   JsonScalar | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
 export type ParseErrorCode =
   | 'SYNTAX'
+  | 'SCHEMA'
   | 'INVALID_UTF8'
   | 'MAX_DEPTH'
   | 'MAX_STRING_LENGTH'
@@ -11,7 +18,7 @@ export type ParseErrorCode =
   | 'MAX_TOTAL_SIZE';
 
 export class JsonParseError extends SyntaxError {
-  override readonly name = 'JsonParseError';
+  override readonly name: string = 'JsonParseError';
 
   constructor(
     message: string,
@@ -24,6 +31,24 @@ export class JsonParseError extends SyntaxError {
       `${message} (line ${String(line)}, column ${String(column)}, offset ${String(offset)})`,
     );
   }
+}
+
+export class SchemaValidationError extends JsonParseError {
+  override readonly name = 'SchemaValidationError';
+
+  constructor(
+    readonly issue: SchemaIssue,
+    offset: number,
+    line: number,
+    column: number,
+  ) {
+    super(issue.message, 'SCHEMA', offset, line, column);
+  }
+}
+
+export interface ParserCoercionDiagnostic extends CoercionDiagnostic {
+  readonly offset: number;
+  readonly message: string;
 }
 
 export interface PartialSnapshot {
@@ -45,6 +70,8 @@ interface PartialEvent {
 }
 
 export type ParserEvent =
+  | { readonly type: 'doomed'; readonly issue: SchemaIssue }
+  | { readonly type: 'coercion'; readonly diagnostic: ParserCoercionDiagnostic }
   | { readonly type: 'value'; readonly value: JsonValue }
   | { readonly type: 'key'; readonly key: string; readonly path: string }
   | { readonly type: 'error'; readonly error: JsonParseError }
@@ -66,6 +93,8 @@ export interface ParserOptions {
   readonly maxStringLength?: number;
   readonly maxNumberLength?: number;
   readonly maxTotalSize?: number;
+  readonly schema?: CompiledSchema;
+  readonly coerce?: boolean;
   readonly numberMode?: 'number' | 'string' | 'bigint';
   readonly partial?: 'off' | 'snapshot' | 'patch';
   readonly onEvent?: (event: ParserEvent) => void;
@@ -102,7 +131,9 @@ export interface RepairOptions extends Omit<ParserOptions, 'mode' | 'onEvent'> {
 
 export interface RepairResult<Framing extends ParserFraming = 'single'> {
   readonly value: Framing extends 'single' ? JsonValue : readonly JsonValue[];
-  readonly diagnostics: readonly RepairDiagnostic[];
+  readonly diagnostics: readonly (
+    RepairDiagnostic | ParserCoercionDiagnostic
+  )[];
   readonly truncated: boolean;
 }
 

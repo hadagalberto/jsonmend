@@ -1,4 +1,8 @@
-import type { RepairDiagnostic, RepairOptions } from './types.js';
+import type {
+  ParserCoercionDiagnostic,
+  RepairDiagnostic,
+  RepairOptions,
+} from './types.js';
 
 const quoteEnds = new Map([
   ['"', '"'],
@@ -85,7 +89,7 @@ export function validEscape(
 }
 
 export class RepairSource {
-  readonly diagnostics: RepairDiagnostic[] = [];
+  readonly diagnostics: (RepairDiagnostic | ParserCoercionDiagnostic)[] = [];
   readonly literalPolicy: NonNullable<RepairOptions['literalPolicy']>;
   readonly onEvent: RepairOptions['onEvent'];
   truncated = false;

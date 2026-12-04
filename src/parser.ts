@@ -14,7 +14,10 @@ import {
 } from './repair.js';
 import { Container, pointer, setMember, snapshot } from './snapshot.js';
 import type { Path, ViewNode } from './snapshot.js';
-import { JsonParseError } from './types.js';
+import type { CompiledSchema, SchemaIssue, SchemaResult } from './schema.js';
+import type { Kind } from './schema-rules.js';
+import type { SchemaPrefix } from './schema-prefix.js';
+import { JsonParseError, SchemaValidationError } from './types.js';
 import type {
   ExtractJsonOptions,
   JsonScalar,
@@ -166,6 +169,11 @@ class JsonParser {
   private readonly numberMode: NonNullable<ParserOptions['numberMode']>;
   private readonly partialMode: NonNullable<ParserOptions['partial']>;
   private readonly records: JsonValue[] | undefined;
+  private readonly schema: CompiledSchema | undefined;
+  private readonly prefix: SchemaPrefix | undefined;
+  private readonly coerce: boolean;
+  private schemaResult: SchemaResult | undefined;
+  private doomed = false;
 
   private readonly stack: Frame[] = [];
   private token: Token | undefined;
@@ -194,7 +202,7 @@ class JsonParser {
     options: ParserOptions | RepairOptions,
     private readonly framing: ParserFraming = 'single',
     private readonly onEvent?: ParserOptions['onEvent'],
-    source?: RepairSource,
+    private readonly repair?: RepairSource,
   ) {
     this.depthLimit = limit(options.maxDepth, 512, 'maxDepth');
     this.stringLimit = limit(
@@ -207,7 +215,13 @@ class JsonParser {
     this.numberMode = options.numberMode ?? 'number';
     this.partialMode = onEvent ? (options.partial ?? 'off') : 'off';
     this.records = framing === 'single' ? undefined : [];
-    this.source = source;
+    this.source = repair;
+    this.schema = options.schema;
+    this.coerce = options.coerce === true;
+    if (this.schema && this.numberMode !== 'number')
+      throw new TypeError('Schemas require the default numberMode');
+    this.prefix =
+      onEvent && !repair ? this.schema?.prefix(this.coerce) : undefined;
   }
 
   get operations(): number {
@@ -259,9 +273,10 @@ class JsonParser {
       this.result = Object.freeze(this.records);
     } else {
       if (value === undefined) this.fail('Unexpected end of JSON input');
-      this.result = value;
+      const checked = this.checkSchema(value);
+      this.result = checked;
       this.view = undefined;
-      this.emit({ type: 'value', value });
+      this.emit({ type: 'value', value: checked });
     }
     return this.result;
   }
@@ -664,10 +679,58 @@ class JsonParser {
 
   private commitRecord(value: JsonValue): void {
     this.work++;
-    this.records?.push(value);
+    const checked = this.checkSchema(value);
+    this.records?.push(checked);
+    this.schemaResult = undefined;
+    this.doomed = false;
     this.root = undefined;
     this.view = undefined;
-    this.emit({ type: 'value', value });
+    this.emit({ type: 'value', value: checked });
+  }
+
+  private reportDoom(issue: SchemaIssue | undefined): void {
+    if (!issue || this.doomed) return;
+    this.doomed = true;
+    this.emit({ type: 'doomed', issue });
+  }
+
+  private schemaComplete(value: JsonValue): void {
+    if (!this.prefix) return;
+    this.reportDoom(this.prefix.complete(value));
+    if (this.stack.length === 0) {
+      this.schemaResult = this.schema?.validate(value, { coerce: this.coerce });
+      if (this.schemaResult?.valid === false)
+        this.reportDoom(this.schemaResult.issue);
+    }
+  }
+
+  private checkSchema(value: JsonValue): JsonValue {
+    const result =
+      this.schemaResult ??
+      this.schema?.validate(value, { coerce: this.coerce });
+    if (!result) return value;
+    if (!result.valid) {
+      const error = new SchemaValidationError(
+        result.issue,
+        this.offset,
+        this.line,
+        this.column,
+      );
+      this.reportDoom(result.issue);
+      this.failure = { cause: error };
+      this.emit({ type: 'error', error });
+      throw error;
+    }
+    for (const entry of result.diagnostics) {
+      const diagnostic = {
+        ...entry,
+        offset: this.offset,
+        message: 'Coerced a JSON string to a number',
+      };
+      this.repair?.diagnostics.push(diagnostic);
+      this.emit({ type: 'coercion', diagnostic });
+    }
+    return result.value;
   }
 
   private checkActive(): void {
@@ -881,8 +944,10 @@ class JsonParser {
         break;
       case 'arrayAfter':
         if (char === ']') this.close(frame);
-        else if (char === ',') frame.state = 'arrayValue';
-        else this.fail('Expected comma or closing bracket');
+        else if (char === ',') {
+          frame.state = 'arrayValue';
+          this.reportDoom(this.prefix?.comma());
+        } else this.fail('Expected comma or closing bracket');
         break;
       case 'objectStart':
         if (char === '}') {
@@ -925,6 +990,7 @@ class JsonParser {
         this.fail('Maximum container depth exceeded', 'MAX_DEPTH');
       }
       const array = char === '[';
+      this.reportDoom(this.prefix?.start(array ? 'array' : 'object'));
       const container = new Container(array ? 'array' : 'object');
       const op = this.store(container.value, container);
       this.stack.push({
@@ -940,7 +1006,9 @@ class JsonParser {
       });
       return;
     }
+    let kind: Kind | boolean | null;
     if (char === '"') {
+      kind = 'string';
       this.token = {
         kind: 'string',
         key: false,
@@ -950,14 +1018,16 @@ class JsonParser {
         remaining: 0,
       };
     } else if (char === 't' || char === 'f' || char === 'n') {
+      kind = char === 'n' ? null : char === 't';
       const text = char === 't' ? 'true' : char === 'f' ? 'false' : 'null';
       this.token = {
         kind: 'literal',
         text,
-        value: char === 'n' ? null : char === 't',
+        value: kind,
         next: 1,
       };
     } else if (char === '-' || digit(char)) {
+      kind = 'number';
       const state = char === '-' ? 'minus' : char === '0' ? 'zero' : 'integer';
       const number: NumberToken = {
         kind: 'number',
@@ -970,6 +1040,7 @@ class JsonParser {
     } else {
       this.fail('Expected a JSON value');
     }
+    this.reportDoom(this.prefix?.start(kind));
     this.partial(path, 'inProgress', path);
   }
 
@@ -1022,6 +1093,8 @@ class JsonParser {
       );
     }
     token.parts.push(char);
+    if (this.prefix && !this.doomed && isString && !token.key)
+      this.reportDoom(this.prefix.unit(char));
   }
 
   private finishNumber(token: NumberToken): JsonScalar {
@@ -1053,6 +1126,7 @@ class JsonParser {
     this.token = undefined;
     frame.key = key;
     frame.state = 'objectColon';
+    this.reportDoom(this.prefix?.key(key));
     if (this.onEvent) {
       const path: Path = { parent: frame.path, segment: key };
       let location: string | undefined;
@@ -1070,6 +1144,7 @@ class JsonParser {
     const path = this.valuePath();
     this.token = undefined;
     const op = this.store(value, value);
+    this.schemaComplete(value);
     this.partial(path, 'complete', this.openPath(), { op, value });
   }
 
@@ -1118,6 +1193,7 @@ class JsonParser {
     Object.freeze(frame.container.value);
     frame.container.closedAt = ++this.revision;
     this.stack.pop();
+    this.schemaComplete(frame.container.value);
     this.partial(frame.path, 'complete', this.openPath());
   }
 

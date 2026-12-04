@@ -1,0 +1,591 @@
+import fc from 'fast-check';
+import * as v from 'valibot';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import { z } from 'zod';
+import { createParser } from '../src/index.js';
+import type {
+  ParserEvent,
+  ParserFraming,
+  RepairParserEvent,
+} from '../src/index.js';
+import {
+  compileSchema,
+  SchemaDefinitionError,
+  SchemaValidationError,
+  validateStandard,
+} from '../src/schema.js';
+
+// Configuration errors protect against accepting data using fewer constraints
+// than the caller supplied. References can resolve only to compiled own nodes.
+it.each([
+  [null, '', 'schema'],
+  [[], '', 'schema'],
+  [{ $schema: 'https://json-schema.org/draft/2019-09/schema' }, '', '$schema'],
+  [
+    { properties: { 'a/b~': { default: 'x' } } },
+    '/properties/a~1b~0',
+    'default',
+  ],
+  [{ anyOf: [true, { contains: true }] }, '/anyOf/1', 'contains'],
+  [
+    { $defs: { unused: { unevaluatedItems: false } } },
+    '/$defs/unused',
+    'unevaluatedItems',
+  ],
+  [{ $ref: 'https://example.invalid/s' }, '', '$ref'],
+  [{ $ref: 'file:///synthetic.json' }, '', '$ref'],
+  [{ $ref: '#anchor' }, '', '$ref'],
+  [{ $ref: '#/%XX' }, '', '$ref'],
+  [{ $ref: '#/%FF' }, '', '$ref'],
+  [{ $ref: '#/$defs/a#b', $defs: { 'a#b': true } }, '', '$ref'],
+  [{ $ref: '#/$defs/~2' }, '', '$ref'],
+  [{ $ref: '#/$defs/constructor', $defs: {} }, '', '$ref'],
+  [{ $ref: '#/const', const: {} }, '', '$ref'],
+  [
+    { $ref: '#/$defs/a', $defs: { a: { allOf: [{ $ref: '#' }] } } },
+    '/$defs/a/allOf/0',
+    '$ref',
+  ],
+  [{ type: [] }, '', 'type'],
+  [{ type: ['null', 'null'] }, '', 'type'],
+  [{ type: 'timestamp' }, '', 'type'],
+  [{ required: ['x', 'x'] }, '', 'required'],
+  [{ required: [false] }, '', 'required'],
+  [{ properties: [] }, '', 'properties'],
+  [{ $defs: false }, '', '$defs'],
+  [{ enum: false }, '', 'enum'],
+  [{ prefixItems: [] }, '', 'prefixItems'],
+  [{ oneOf: true }, '', 'oneOf'],
+  [{ minLength: -1 }, '', 'minLength'],
+  [{ maxItems: 1.5 }, '', 'maxItems'],
+  [{ minimum: '1' }, '', 'minimum'],
+  [{ multipleOf: 0 }, '', 'multipleOf'],
+  [{ pattern: '[' }, '', 'pattern'],
+  [{ pattern: true }, '', 'pattern'],
+  [{ format: 'hostname' }, '', 'format'],
+])('rejects invalid or unsupported schema %j', (schema, path, keyword) => {
+  expect(() => compileSchema(schema)).toThrow(SchemaDefinitionError);
+  expect(() => compileSchema(schema)).toThrow(
+    expect.objectContaining({ path, keyword }),
+  );
+});
+
+it('uses only own keys and preserves special keys without prototype mutation', () => {
+  // A required inherited property is absent. An own __proto__ property is ordinary JSON data.
+  const schema = compileSchema({
+    type: 'object',
+    required: ['__proto__', 'constructor'],
+    properties: {
+      ['__proto__']: { type: 'integer' },
+      constructor: { type: 'integer' },
+    },
+    additionalProperties: false,
+  });
+  expect(schema.validate({ ['__proto__']: 1 }).valid).toBe(false);
+  const result = schema.validate(
+    { ['__proto__']: '1', constructor: '2' },
+    { coerce: true },
+  );
+  expect(result).toMatchObject({
+    valid: true,
+    value: { ['__proto__']: 1, constructor: 2 },
+  });
+  if (result.valid)
+    expect(Object.getPrototypeOf(result.value)).toBe(Object.prototype);
+  expect(
+    compileSchema({ additionalProperties: false }).validate({ constructor: 1 })
+      .valid,
+  ).toBe(false);
+});
+
+it('rejects numbers outside the finite instance representation, even under an unconstrained member', () => {
+  // RFC 8259 §6 excludes Infinity as a JSON number representation. JavaScript
+  // can produce it on overflow, even within a syntactically correct document.
+  const schema = compileSchema(true);
+  expect(schema.validate({ 'list/': [Infinity] })).toMatchObject({
+    valid: false,
+    issue: { path: '/list~1/0', keyword: 'number' },
+  });
+  expect(schema.validate({ n: 1n })).toMatchObject({
+    valid: false,
+    issue: { path: '/n', keyword: 'number' },
+  });
+  const parser = createParser({ schema });
+  parser.write('{"n":1e999}');
+  expect(() => parser.end()).toThrow(SchemaValidationError);
+});
+
+it('snapshots schema data and resolves escaped own definitions only', () => {
+  // https://www.rfc-editor.org/rfc/rfc6901#section-6
+  // RFC 6901 decodes URI escapes first, then ~1 and ~0 within each token.
+  const source = {
+    $defs: { 'a/b~€': { const: { safe: true } } },
+    $ref: '#/$defs/a~1b~0%E2%82%AC',
+  };
+  const schema = compileSchema(source);
+  source.$defs['a/b~€'].const.safe = false;
+  expect(schema.validate({ safe: true }).valid).toBe(true);
+  expect(schema.validate({ safe: false }).valid).toBe(false);
+});
+
+it.each([
+  [0.3, 0.1, true],
+  [0.30000000000000004, 0.1, false],
+  [1e-300, 1e300, false],
+  [1e300, 1e-300, true],
+  [-0.03, 0.01, true],
+])('tests decimal divisibility of %s by %s', (value, divisor, valid) => {
+  // https://json-schema.org/draft/2020-12/json-schema-validation#section-6.2.1
+  // JSON Schema validation §6.2.1. Scale both decimal representations by the
+  // same power of ten and check divisibility on integers.
+  expect(compileSchema({ multipleOf: divisor }).validate(value).valid).toBe(
+    valid,
+  );
+});
+
+it.each([
+  ['date', '1900-02-29', false],
+  ['date', '2000-02-29', true],
+  ['date', '2000-02-29\n', false],
+  ['date-time', '2017-01-01T00:59:60+01:00', true],
+  ['date-time', '2017-01-01T01:59:60+01:00', false],
+  ['date-time', '2020-06-30T23:59:60Z', false],
+  ['date-time', '2016-12-31T23:59:60+00:60', false],
+  ['email', 'synthetic@[IPv6:2001:db8::192.0.2.1]', true],
+  ['email', 'synthetic@[IPv6:2001:db8::192.0.2.999]', false],
+  ['email', 'synthetic@-example.invalid', false],
+  ['email', 'synthetic@example.invalid\n', false],
+  ['uri', 'example://[vF.a:b]/a%20b?x/y?#f?', true],
+  ['uri', 'example://[::1]:9/next', true],
+  ['uri', 'example://[::1]x/next', false],
+  ['uri', 'example://host:bad/next', false],
+  ['uri', 'example://user@host@other/', false],
+  ['uri', 'example:bad%2', false],
+  ['uri', 'example:a#b#c', false],
+  ['uuid', '00000000-0000-0000-0000-000000000000\n', false],
+] as const)('asserts %s syntax for %j', (format, value, valid) => {
+  // https://www.rfc-editor.org/rfc/rfc3339#section-5.6
+  // https://www.rfc-editor.org/rfc/rfc5321#section-4.1.2
+  // https://www.rfc-editor.org/rfc/rfc3986#appendix-A
+  // https://www.rfc-editor.org/rfc/rfc9562#section-4
+  // RFC 3339 §5.6–5.7, RFC 5321 §4.1.2, RFC 3986 Appendix A, RFC 9562 §4.
+  expect(compileSchema({ format }).validate(value).valid).toBe(valid);
+});
+
+describe('streaming schema checks', () => {
+  it.each([
+    [{ type: 'number' }, '"', '', 'type'],
+    [{ type: 'integer' }, '1.1 ', '', 'type'],
+    [{ maxLength: 1 }, '"😃x', '', 'maxLength'],
+    [{ anyOf: [{ enum: ['abc'] }, { const: 'abd' }] }, '"abx', '', 'anyOf'],
+    [{ const: 'abc' }, '"ax', '', 'const'],
+    [{ maxItems: 1 }, '[0, ', '', 'maxItems'],
+    [{ items: { type: 'number' } }, '[0,"', '/1', 'type'],
+    [{ prefixItems: [{ maxLength: 1 }], items: false }, '["a",', '', 'items'],
+    [
+      { additionalProperties: false },
+      '{"extra"',
+      '/extra',
+      'additionalProperties',
+    ],
+    [{ required: ['id'] }, '{}', '', 'required'],
+    [{ items: { required: ['id'] } }, '[{}', '/0', 'required'],
+    [{ not: { const: true } }, 't', '', 'not'],
+    [false, 't', '', 'false'],
+  ])(
+    'reports an irreversible prefix for %j',
+    (source, prefix, path, keyword) => {
+      // Each vector excludes every possible completion under the cited JSON Schema
+      // keyword. A consumed array comma commits to an additional item.
+      const events: ParserEvent[] = [];
+      const parser = createParser({
+        schema: compileSchema(source),
+        onEvent(event) {
+          events.push(event);
+        },
+      });
+      parser.write(prefix);
+      const doomed = events.filter(
+        (event): event is Extract<ParserEvent, { type: 'doomed' }> =>
+          event.type === 'doomed',
+      );
+      expect(doomed).toHaveLength(1);
+      expect(doomed[0]?.issue).toMatchObject({ path, keyword });
+    },
+  );
+
+  it('keeps duplicate keys, unfinished numbers and high surrogate pairs viable', () => {
+    // 1.2 can become integer 12 with e1. A duplicate ancestor member replaces
+    // its entire value. A surrogate pair counts as a single Unicode code point.
+    const schema = compileSchema({
+      properties: {
+        x: { items: { required: ['id'] } },
+        s: { maxLength: 1 },
+        n: { type: 'integer' },
+      },
+      required: ['x', 's', 'n'],
+    });
+    const text = '{"x":[{}],"s":"\\ud83d\\ude00","n":1.2e1,"x":[{"id":true}]}';
+    const events: ParserEvent[] = [];
+    const parser = createParser({
+      schema,
+      onEvent(event) {
+        events.push(event);
+      },
+    });
+    for (const char of text.split('')) parser.write(char);
+    expect(events.some(({ type }) => type === 'doomed')).toBe(false);
+    expect(parser.end()).toEqual(JSON.parse(text));
+  });
+
+  it('validates each record and emits only committed valid values', () => {
+    const events: ParserEvent[] = [];
+    const parser = createParser({
+      schema: compileSchema({ type: 'integer' }),
+      framing: 'ndjson',
+      onEvent(event) {
+        events.push(event);
+      },
+    });
+    expect(() => {
+      parser.write('1\n"2"\n3\n');
+    }).toThrow(SchemaValidationError);
+    expect(events.map(({ type }) => type)).toEqual([
+      'value',
+      'doomed',
+      'error',
+    ]);
+    expect(() => parser.end()).toThrow(SchemaValidationError);
+  });
+
+  it.each(['ndjson', 'concatenated'] as const)(
+    'validates all valid %s records',
+    (framing) => {
+      // JSON numbers are valid integers regardless of record framing.
+      const parser = createParser({
+        schema: compileSchema({ type: 'integer' }),
+        framing,
+      });
+      parser.write('1\n2');
+      expect(parser.end()).toEqual([1, 2]);
+    },
+  );
+
+  it('emits one doomed event per failed record before the error', () => {
+    const events: ParserEvent[] = [];
+    const parser = createParser({
+      schema: compileSchema({ maxLength: 0 }),
+      onEvent(e) {
+        events.push(e);
+      },
+    });
+    parser.write('"abc"');
+    expect(() => parser.end()).toThrow('Value violates maxLength at <root>');
+    expect(events.map(({ type }) => type)).toEqual(['doomed', 'error']);
+  });
+
+  it('keeps syntax errors distinct and validates without a listener', () => {
+    const schema = compileSchema({ type: 'string' });
+    const malformed = createParser({ schema });
+    expect(() => {
+      malformed.write('[' + '\\');
+    }).toThrow(SyntaxError);
+    const invalid = createParser({ schema });
+    invalid.write('0');
+    expect(() => invalid.end()).toThrow(SchemaValidationError);
+  });
+
+  it.each(['string', 'bigint'] as const)(
+    'rejects schema with numberMode %s',
+    (numberMode) => {
+      expect(() =>
+        createParser({ numberMode, schema: compileSchema(true) }),
+      ).toThrow(TypeError);
+    },
+  );
+
+  it('preserves viable prefixes while duplicate keys replace invalid nested values', () => {
+    // A duplicate member replaces the entire earlier subtree. Check every
+    // prefix while values constructed to violate the schema are still visible.
+    fc.assert(
+      fc.property(fc.integer({ min: 1 }), fc.string(), (count, text) => {
+        const schema = compileSchema({
+          items: {
+            properties: { x: { type: 'integer', minimum: 1 } },
+            required: ['x'],
+          },
+        });
+        const parser = createParser({
+          schema,
+          onEvent(event) {
+            expect(event.type).not.toBe('doomed');
+          },
+        });
+        const json =
+          '[{"x":' + JSON.stringify(text) + ',"x":' + String(count) + '}]';
+        for (const unit of json) parser.write(unit);
+        expect(parser.end()).toEqual([{ x: count }]);
+      }),
+    );
+  });
+
+  it('never reports doom for any prefix of generated valid documents', () => {
+    const item = fc.oneof(
+      fc.integer({ min: -50, max: 50 }),
+      fc.string({ maxLength: 8 }),
+      fc.boolean(),
+    );
+    const documents = fc.oneof(
+      fc
+        .jsonValue({ maxDepth: 3 })
+        .map((value) => ({ value, schema: { const: value } })),
+      fc.array(item, { maxLength: 5 }).map((value) => ({
+        value,
+        schema: {
+          $defs: {
+            item: {
+              anyOf: [
+                { type: 'integer', minimum: -50, maximum: 50 },
+                { type: 'string', maxLength: 8 },
+                { type: 'boolean' },
+              ],
+            },
+          },
+          type: 'array',
+          maxItems: 5,
+          items: { $ref: '#/$defs/item' },
+        },
+      })),
+      fc
+        .record({ slot: item, 'a/~': fc.array(item, { maxLength: 3 }) })
+        .map((value) => ({
+          value,
+          schema: {
+            allOf: [
+              { required: ['slot', 'a/~'] },
+              {
+                additionalProperties: false,
+                properties: {
+                  slot: { const: value.slot },
+                  'a/~': { const: value['a/~'] },
+                },
+              },
+            ],
+          },
+        })),
+      fc.constantFrom('', '😀', 'a😀', '\ud83d', '\ude00').map((value) => ({
+        value,
+        schema: { enum: [value, null], maxLength: Array.from(value).length },
+      })),
+    );
+    // The generated data satisfies the schemas by construction. JSON.stringify
+    // gives a known valid completion for every UTF-16 and UTF-8 prefix of it.
+    fc.assert(
+      fc.property(documents, ({ value, schema }) => {
+        const text = JSON.stringify(value);
+        const compiled = compileSchema(schema);
+        for (const units of [
+          text.split(''),
+          Array.from(Buffer.from(text), (byte) => Uint8Array.of(byte)),
+        ]) {
+          const parser = createParser({
+            schema: compiled,
+            onEvent(event) {
+              expect(event.type).not.toBe('doomed');
+            },
+          });
+          for (const unit of units) parser.write(unit);
+          expect(parser.end()).toEqual(JSON.parse(text));
+        }
+      }),
+      { numRuns: 250 },
+    );
+  });
+});
+
+describe('schema-guided coercion', () => {
+  it('normalizes decimal zero and rejects a long nonzero string that underflows', () => {
+    // Zero is exactly representable regardless of fractional trailing zeros.
+    // A strictly positive decimal fraction cannot be represented by zero.
+    const schema = compileSchema({ type: 'number' });
+    expect(schema.validate('0.000e20', { coerce: true })).toMatchObject({
+      valid: true,
+      value: 0,
+    });
+    const tiny = '0.' + '0'.repeat(10_000) + '1';
+    expect(schema.validate(tiny, { coerce: true }).valid).toBe(false);
+  });
+  it('coerces explicit numeric types through objects, tuples, references and allOf', () => {
+    const schema = compileSchema({
+      $defs: { count: { allOf: [{ type: 'integer' }, { minimum: 2 }] } },
+      properties: {
+        'a/~': {
+          prefixItems: [{ $ref: '#/$defs/count' }],
+          items: { type: 'number' },
+        },
+      },
+    });
+    const input = { 'a/~': ['42', '2.5e1'] };
+    expect(schema.validate(input).valid).toBe(false);
+    const result = schema.validate(input, { coerce: true });
+    expect(result).toEqual({
+      valid: true,
+      value: { 'a/~': [42, 25] },
+      diagnostics: [
+        { kind: 'coercion', path: '/a~1~0/0', from: '42', to: 42 },
+        { kind: 'coercion', path: '/a~1~0/1', from: '2.5e1', to: 25 },
+      ],
+    });
+    expect(input).toEqual({ 'a/~': ['42', '2.5e1'] });
+  });
+
+  it.each([
+    ' 2 ',
+    '02',
+    '0x10',
+    '2\n',
+    '1e999',
+    '1e-999',
+    '9007199254740993',
+    '2.5',
+    '2.00000000000000001',
+    '1',
+  ])('rejects unsafe or invalid coercion of %j', (value) => {
+    // RFC 8259 §6 grammar, exact decimal round-trip and minimum >= 2.
+    expect(
+      compileSchema({ type: 'integer', minimum: 2 }).validate(value, {
+        coerce: true,
+      }),
+    ).toMatchObject({
+      valid: false,
+      issue: { path: '', keyword: value === '1' ? 'minimum' : 'type' },
+    });
+  });
+
+  it('preserves accepted strings and avoids inferring a union branch or negation', () => {
+    for (const source of [
+      { type: ['string', 'number'] },
+      { anyOf: [{ type: 'number' }, { const: '42' }] },
+      { not: { type: 'number' } },
+    ]) {
+      expect(compileSchema(source).validate('42', { coerce: true })).toEqual({
+        valid: true,
+        value: '42',
+        diagnostics: [],
+      });
+    }
+  });
+
+  it.each(['single', 'ndjson', 'concatenated'] satisfies ParserFraming[])(
+    'emits committed coercions in %s mode',
+    (framing) => {
+      const schema = compileSchema({
+        additionalProperties: { type: 'integer' },
+      });
+      const events: RepairParserEvent[] = [];
+      const parser = createParser({
+        mode: 'repair',
+        framing,
+        schema,
+        coerce: true,
+        onEvent(e) {
+          events.push(e);
+        },
+      });
+      parser.write('{n:"42"}');
+      const result = parser.end();
+      const value = { n: 42 };
+      expect(result.value).toEqual(framing === 'single' ? value : [value]);
+      expect(result.diagnostics.map(({ kind }) => kind)).toEqual([
+        'unquoted-key',
+        'coercion',
+      ]);
+      expect(events.map(({ type }) => type)).toEqual([
+        'diagnostic',
+        'key',
+        'coercion',
+        'value',
+      ]);
+    },
+  );
+
+  it('never emits speculative diagnostics for a rejected record', () => {
+    const events: ParserEvent[] = [];
+    const schema = compileSchema({
+      properties: { n: { type: 'number' }, x: { const: 1 } },
+    });
+    const parser = createParser({
+      schema,
+      coerce: true,
+      onEvent(e) {
+        events.push(e);
+      },
+    });
+    parser.write('{"n":"2","x":false}');
+    expect(() => parser.end()).toThrow(SchemaValidationError);
+    expect(events.map(({ type }) => type)).toEqual([
+      'key',
+      'key',
+      'doomed',
+      'error',
+    ]);
+  });
+});
+
+describe('Standard Schema v1', () => {
+  // https://standardschema.dev/ specifies a success value (possibly transformed),
+  // mapped issues, and a sync or async validate function.
+  const zod = z.object({
+    count: z
+      .string()
+      .regex(/^[0-9]+$/)
+      .transform(Number),
+  });
+  const valibot = v.objectAsync({
+    count: v.pipeAsync(
+      v.number(),
+      v.checkAsync(
+        async (n) => Promise.resolve(n > 0),
+        'Positive count required',
+      ),
+    ),
+  });
+
+  it('validates and infers the Zod output on a completed parser value', async () => {
+    const parser = createParser();
+    parser.write('{"count":"42"}');
+    const result = await validateStandard(zod, parser.end());
+    expect(result).toEqual({ value: { count: 42 } });
+    if (!result.issues)
+      expectTypeOf(result.value).toEqualTypeOf<{ count: number }>();
+    const invalid = await validateStandard(zod, { count: 'no' });
+    expect(invalid.issues).toEqual([
+      expect.objectContaining({ path: ['count'] }),
+    ]);
+  });
+
+  it('awaits real Valibot validation and preserves the issue path', async () => {
+    expect(await validateStandard(valibot, { count: 1 })).toMatchObject({
+      value: { count: 1 },
+    });
+    expect((await validateStandard(valibot, { count: 0 })).issues).toEqual([
+      expect.objectContaining({
+        message: 'Positive count required',
+        path: [expect.objectContaining({ key: 'count' })],
+      }),
+    ]);
+  });
+
+  it('rejects unknown Standard Schema versions', async () => {
+    const schema = {
+      '~standard': {
+        version: 2,
+        vendor: 'synthetic',
+        validate: () => ({ value: 1 }),
+      },
+    };
+    await expect(
+      Reflect.apply(validateStandard, undefined, [schema, null]),
+    ).rejects.toThrow(TypeError);
+  });
+});
