@@ -19,6 +19,7 @@ const files = [
   'enum',
   'exclusiveMaximum',
   'exclusiveMinimum',
+  'infinite-loop-detection',
   'items',
   'maximum',
   'maxItems',
@@ -35,6 +36,12 @@ const files = [
   'ref',
   'required',
   'type',
+  // Optional files that exercise supported keywords: arbitrary-precision
+  // numbers, float overflow in multipleOf, and ECMAScript regular expressions.
+  'optional/bignum',
+  'optional/float-overflow',
+  'optional/ecmascript-regex',
+  'optional/non-bmp-regex',
   ...['date-time', 'date', 'email', 'uri', 'uuid'].map(
     (format) => 'optional/format/' + format,
   ),
@@ -88,6 +95,24 @@ const outsideSubset = new Map([
   ['ref with absolute-path-reference', '$id'],
   ['$id with file URI still resolves pointers - *nix', '$id'],
   ['$id with file URI still resolves pointers - windows', '$id'],
+  [
+    'patterns always use unicode semantics with patternProperties',
+    'patternProperties',
+  ],
+  [
+    '\\w in patternProperties matches [A-Za-z0-9_], not unicode letters',
+    'patternProperties',
+  ],
+  ['patternProperties with ASCII ranges', 'patternProperties'],
+  [
+    '\\d in patternProperties matches [0-9], not unicode digits',
+    'patternProperties',
+  ],
+  ['patternProperties with non-ASCII digits', 'patternProperties'],
+  [
+    'Proper UTF-16 surrogate pair handling: patternProperties',
+    'patternProperties',
+  ],
 ]);
 
 for (const file of files) {

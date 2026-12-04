@@ -655,3 +655,155 @@ describe('streaming prefix work', () => {
     }
   });
 });
+
+describe('prefix validity for generated schemas', () => {
+  type Json =
+    null | boolean | number | string | Json[] | { [key: string]: Json };
+  const kinds = ['null', 'boolean', 'object', 'array', 'string', 'number'];
+  const kindOf = (value: Json): string =>
+    value === null
+      ? 'null'
+      : Array.isArray(value)
+        ? 'array'
+        : typeof value === 'number' && Number.isInteger(value)
+          ? 'integer'
+          : typeof value;
+
+  // Builds a schema that the given value satisfies, by the keyword semantics
+  // of draft 2020-12 (validation §§6.1–6.5, core §10.2). Every branch keeps at
+  // least one path that accepts the value; the generated schema is also
+  // asserted against the value before the streaming check runs.
+  // https://json-schema.org/draft/2020-12/json-schema-validation
+  function schemaFor(value: Json, pick: () => number, depth = 0): unknown {
+    const type = kindOf(value);
+    const others = kinds.filter(
+      (other) => other !== type && !(type === 'integer' && other === 'number'),
+    );
+    const other = others[Math.floor(pick() * others.length)] ?? 'null';
+    const nested = depth < 3;
+    switch (Math.floor(pick() * 12)) {
+      case 0:
+        return true;
+      case 1:
+        return { type: pick() < 0.5 ? type : [type, other] };
+      case 2:
+        return { enum: [pick() < 0.5 ? 'zz' : 7, value] };
+      case 3:
+        return { const: value };
+      case 4:
+        return { not: { type: other } };
+      case 5:
+        return nested
+          ? { anyOf: [{ type: other }, schemaFor(value, pick, depth + 1)] }
+          : true;
+      case 6:
+        return nested
+          ? { oneOf: [false, schemaFor(value, pick, depth + 1)] }
+          : true;
+      case 7:
+        return nested
+          ? {
+              allOf: [
+                schemaFor(value, pick, depth + 1),
+                schemaFor(value, pick, depth + 1),
+              ],
+            }
+          : true;
+      case 8:
+        return depth === 0
+          ? {
+              $defs: { d: schemaFor(value, pick, depth + 1) },
+              $ref: '#/$defs/d',
+            }
+          : true;
+    }
+    if (typeof value === 'string') {
+      const length = Array.from(value).length;
+      return {
+        type: 'string',
+        maxLength: length + Math.floor(pick() * 2),
+        minLength: Math.max(0, length - 1),
+      };
+    }
+    if (typeof value === 'number')
+      return {
+        type,
+        minimum: value - Math.floor(pick() * 3),
+        maximum: value + Math.floor(pick() * 3),
+      };
+    if (Array.isArray(value)) {
+      const schema: Record<string, unknown> = {
+        type: 'array',
+        maxItems: value.length + Math.floor(pick() * 2),
+        minItems: Math.max(0, value.length - 1),
+      };
+      if (nested && value.length > 0 && pick() < 0.5)
+        schema.prefixItems = value.map((item) =>
+          schemaFor(item, pick, depth + 1),
+        );
+      if (nested && pick() < 0.5)
+        schema.items =
+          value.length > 0
+            ? { anyOf: value.map((item) => ({ const: item })) }
+            : false;
+      else if (schema.prefixItems) schema.items = false;
+      return schema;
+    }
+    if (value !== null && typeof value === 'object') {
+      const keys = Object.keys(value);
+      const schema: Record<string, unknown> = {
+        type: 'object',
+        required: keys.filter(() => pick() < 0.5),
+      };
+      if (nested) {
+        schema.properties = Object.fromEntries(
+          keys.map((key) => [
+            key,
+            schemaFor(value[key] ?? null, pick, depth + 1),
+          ]),
+        );
+        if (pick() < 0.5) schema.additionalProperties = false;
+      }
+      return schema;
+    }
+    return { type };
+  }
+
+  it('never reports doom for any text or byte prefix of a valid document', () => {
+    fc.assert(
+      fc.property(
+        fc.jsonValue({ maxDepth: 3 }),
+        fc.array(
+          fc.double({ min: 0, max: 1, maxExcluded: true, noNaN: true }),
+          {
+            minLength: 64,
+            maxLength: 64,
+          },
+        ),
+        (generated, choices) => {
+          const value = generated as Json;
+          let next = 0;
+          const pick = () => choices[next++ % choices.length] ?? 0;
+          const definition = schemaFor(value, pick);
+          const compiled = compileSchema(definition);
+          expect(compiled.validate(value).valid).toBe(true);
+          const text = JSON.stringify(value);
+          for (const units of [
+            text.split(''),
+            Array.from(Buffer.from(text), (byte) => Uint8Array.of(byte)),
+          ]) {
+            const parser = createParser({
+              schema: compiled,
+              onEvent(event) {
+                expect(event.type).not.toBe('doomed');
+              },
+            });
+            for (const unit of units) parser.write(unit);
+            parser.end();
+          }
+        },
+      ),
+      { numRuns: 400 },
+    );
+  });
+});
