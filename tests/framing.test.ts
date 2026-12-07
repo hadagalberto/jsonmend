@@ -315,6 +315,7 @@ it.each(['ndjson', 'concatenated'] as const)(
           run(partition(encoder.encode(source)));
         },
       ),
+      { numRuns: 100, seed: 0x4a534f4e },
     );
   },
 );

@@ -89,26 +89,53 @@ function copyJson(
   fail: (message: string) => never,
   active: Set<object>,
 ): JsonValue {
-  if (
-    value === null ||
-    typeof value === 'string' ||
-    typeof value === 'boolean' ||
-    (typeof value === 'number' && Number.isFinite(value))
-  )
-    return value;
-  if (!isArray(value) && !record(value)) return fail('Expected JSON data');
-  if (active.has(value)) return fail('Cyclic JSON data');
-  active.add(value);
-  const copy = isArray(value)
-    ? Array.from(value, (entry) => copyJson(entry, fail, active))
-    : Object.fromEntries(
-        Object.entries(value).map(([key, entry]) => [
-          key,
-          copyJson(entry, fail, active),
-        ]),
-      );
-  active.delete(value);
-  return copy;
+  const copied = new WeakMap<object, JsonValue>();
+  const stack: {
+    source: object;
+    target: JsonValue[] | Record<string, JsonValue>;
+    entries: Iterator<readonly [number | string, unknown], unknown>;
+  }[] = [];
+
+  function visit(entry: unknown): JsonValue {
+    if (
+      entry === null ||
+      typeof entry === 'string' ||
+      typeof entry === 'boolean' ||
+      (typeof entry === 'number' && Number.isFinite(entry))
+    )
+      return entry;
+    if (!isArray(entry) && !record(entry)) return fail('Expected JSON data');
+    if (active.has(entry)) return fail('Cyclic JSON data');
+    const known = copied.get(entry);
+    if (known !== undefined) return known;
+
+    const array = isArray(entry);
+    const target: JsonValue[] | Record<string, JsonValue> = array ? [] : {};
+    const entries = array ? entry.entries() : Object.entries(entry).values();
+    active.add(entry);
+    copied.set(entry, target);
+    stack.push({ source: entry, target, entries });
+    return target;
+  }
+
+  const root = visit(value);
+  for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
+    const member = frame.entries.next();
+    if (member.done) {
+      active.delete(frame.source);
+      stack.pop();
+      continue;
+    }
+    const [key, entry] = member.value;
+    const child = visit(entry);
+    if (Array.isArray(frame.target)) frame.target.push(child);
+    else
+      Object.defineProperty(frame.target, key, {
+        value: child,
+        enumerable: true,
+      });
+  }
+  return root;
 }
 
 interface Decimal<Digits = string> {
@@ -369,23 +396,34 @@ export function buildRules(source: unknown): Rule {
   const checked = new Set<Rule>();
   const checking = new Set<Rule>();
   const paths = new Map(Array.from(nodes, ([path, rule]) => [rule, path]));
-  function check(node: Rule, from: Rule): void {
-    if (checked.has(node)) return;
-    if (checking.has(node))
-      throw new SchemaDefinitionError(
-        paths.get(from) ?? '',
-        '$ref',
-        'Reference cycle at the same instance location',
-      );
-    checking.add(node);
-    for (const child of node.same) check(child, node);
-    for (const child of node.anyOf ?? []) check(child, node);
-    for (const child of node.oneOf ?? []) check(child, node);
-    if (node.not) check(node.not, node);
-    checking.delete(node);
-    checked.add(node);
+  for (const entry of nodes.values()) {
+    if (checked.has(entry)) continue;
+    const pending = [{ node: entry, from: entry, exit: false }];
+    for (let step = pending.pop(); step; step = pending.pop()) {
+      const { node, from, exit } = step;
+      if (exit) {
+        checking.delete(node);
+        checked.add(node);
+        continue;
+      }
+      if (checked.has(node)) continue;
+      if (checking.has(node))
+        throw new SchemaDefinitionError(
+          paths.get(from) ?? '',
+          '$ref',
+          'Reference cycle at the same instance location',
+        );
+      checking.add(node);
+      pending.push({ node, from, exit: true });
+      if (node.not) pending.push({ node: node.not, from: node, exit: false });
+      for (const group of [node.oneOf, node.anyOf, node.same]) {
+        if (!group) continue;
+        for (let i = group.length - 1; i >= 0; i--) {
+          pending.push({ node: group[i] as Rule, from: node, exit: false });
+        }
+      }
+    }
   }
-  for (const node of nodes.values()) check(node, node);
   return root;
 }
 
@@ -401,34 +439,50 @@ function array(value: JsonValue): value is readonly JsonValue[] {
 }
 
 export function equal(left: JsonValue, right: JsonValue): boolean {
-  if (left === right) return true;
   if (
+    left === right ||
     left === null ||
     right === null ||
     typeof left !== 'object' ||
     typeof right !== 'object'
   )
-    return false;
-  if (array(left))
-    return (
-      array(right) &&
-      left.length === right.length &&
-      left.every((item, i) => {
-        const other = right[i];
-        return other !== undefined && equal(item, other);
-      })
-    );
-  if (array(right)) return false;
-  const entries = Object.entries(left);
-  return (
-    entries.length === Object.keys(right).length &&
-    entries.every(([key, entry]) => {
-      const other = right[key];
-      return (
-        Object.hasOwn(right, key) && other !== undefined && equal(entry, other)
-      );
-    })
-  );
+    return left === right;
+  const pairs: [JsonValue, JsonValue][] = [[left, right]];
+  const compared = new WeakMap<object, WeakSet<object>>();
+  for (let pair = pairs.pop(); pair; pair = pairs.pop()) {
+    const [expected, received] = pair;
+    if (expected === received) continue;
+    if (
+      expected === null ||
+      received === null ||
+      typeof expected !== 'object' ||
+      typeof received !== 'object'
+    )
+      return false;
+
+    let seen = compared.get(expected);
+    if (seen?.has(received)) continue;
+    if (!seen) compared.set(expected, (seen = new WeakSet()));
+    seen.add(received);
+    if (array(expected)) {
+      if (!array(received) || expected.length !== received.length) return false;
+      for (const [index, entry] of expected.entries()) {
+        const other = received[index];
+        if (other === undefined) return false;
+        pairs.push([entry, other]);
+      }
+    } else {
+      if (array(received)) return false;
+      const entries = Object.entries(expected);
+      if (entries.length !== Object.keys(received).length) return false;
+      for (const [key, entry] of entries) {
+        const other = received[key];
+        if (other === undefined || !Object.hasOwn(received, key)) return false;
+        pairs.push([entry, other]);
+      }
+    }
+  }
+  return true;
 }
 
 export function itemRule(rule: Rule, index: number): Rule | undefined {
@@ -454,6 +508,7 @@ export function checkNumbers(
   // An explicit stack, so the depth checked is not bounded by the call stack.
   // Members are pushed in reverse to visit them in document order.
   const pending: (readonly [JsonValue, string])[] = [[value, path]];
+  const seen = new WeakSet();
   for (let next = pending.pop(); next; next = pending.pop()) {
     const [current, at] = next;
     if (
@@ -462,6 +517,8 @@ export function checkNumbers(
     )
       return issue(at, 'number');
     if (current !== null && typeof current === 'object') {
+      if (seen.has(current)) continue;
+      seen.add(current);
       const members = Object.entries<JsonValue>(current);
       for (let i = members.length - 1; i >= 0; i--) {
         const [key, entry] = members[i] as [string, JsonValue];
@@ -472,12 +529,49 @@ export function checkNumbers(
   return undefined;
 }
 
-// Streaming checks validate deeply frozen parser values. A record of valid
-// (rule, container) pairs lets an enclosing container reuse its children's
-// results instead of revalidating each subtree at every enclosing close.
-export interface Validation {
-  work: number;
-  readonly valid: WeakMap<object, WeakSet<Rule>>;
+interface Location {
+  readonly key: string | number;
+  readonly next: Location | undefined;
+}
+
+interface Failure {
+  readonly keyword: string;
+  readonly location?: Location;
+}
+
+type Outcome = Failure | null;
+
+// Applicators and references can reach the same rule and instance more than
+// once. Cache both verdicts for containers, including frozen values checked
+// on earlier streaming boundaries. Failures are relative to the checked
+// instance, so they can be reused at any input path. Keep only the most recent
+// scalar so distinct scalar values do not fill a separate cache.
+export class Validation {
+  work = 0;
+  private readonly containers = new WeakMap<Rule, WeakMap<object, Outcome>>();
+  private readonly scalars = new Map<Rule, Outcome>();
+  private scalar: JsonValue | undefined;
+
+  reuse(rule: Rule, value: JsonValue): Outcome | undefined {
+    if (value !== null && typeof value === 'object')
+      return this.containers.get(rule)?.get(value);
+    if (value === this.scalar) return this.scalars.get(rule);
+    return undefined;
+  }
+
+  remember(rule: Rule, value: JsonValue, outcome: Outcome): void {
+    if (value !== null && typeof value === 'object') {
+      let instances = this.containers.get(rule);
+      if (!instances) this.containers.set(rule, (instances = new WeakMap()));
+      instances.set(value, outcome);
+    } else {
+      if (this.scalar !== value) {
+        this.scalar = value;
+        this.scalars.clear();
+      }
+      this.scalars.set(rule, outcome);
+    }
+  }
 }
 
 // Validation keeps its own stack of pending (rule, value) checks instead of
@@ -497,40 +591,28 @@ class Check {
   index = 0;
   matched = 0;
   // Whether the check started a subschema check whose outcome it has not
-  // consumed yet, and for member checks, the rule and path of that member.
+  // consumed yet, and for member checks, the rule and key of that member.
   waiting = false;
   child: Rule | undefined = undefined;
-  childPath = '';
+  childKey: string | number = '';
 
   constructor(
     readonly rule: Rule,
     readonly value: JsonValue,
-    readonly path: string,
     readonly members: readonly (readonly [string, JsonValue])[] | undefined,
   ) {}
 }
 
 // Runs the keywords that do not need a subschema result. Returns an issue,
 // null when the value already passes, or a Check for the remaining work.
-function begin(
-  rule: Rule,
-  value: JsonValue,
-  path: string,
-  context: Validation | undefined,
-): SchemaIssue | Check | null {
-  const container =
-    value !== null && typeof value === 'object' ? value : undefined;
-  if (context) {
-    context.work++;
-    if (container && context.valid.get(container)?.has(rule)) return null;
-  }
-  if (rule.rejected) return issue(path, 'false');
+function begin(rule: Rule, value: JsonValue): Outcome | Check {
+  if (rule.rejected) return { keyword: 'false' };
   const valueKind = kind(value);
   if (
     typeof value === 'bigint' ||
     (typeof value === 'number' && !Number.isFinite(value))
   )
-    return issue(path, 'number');
+    return { keyword: 'number' };
   if (
     rule.types &&
     !rule.types.includes(valueKind) &&
@@ -540,24 +622,24 @@ function begin(
       Number.isInteger(value)
     )
   )
-    return issue(path, 'type');
+    return { keyword: 'type' };
   if (rule.constants && !rule.constants.some((entry) => equal(entry, value)))
-    return issue(path, 'const');
+    return { keyword: 'const' };
   if (rule.enum && !rule.enum.some((entry) => equal(entry, value)))
-    return issue(path, 'enum');
+    return { keyword: 'enum' };
 
   let members: (readonly [string, JsonValue])[] | undefined;
   if (typeof value === 'number') {
     if (rule.minimum !== undefined && value < rule.minimum)
-      return issue(path, 'minimum');
+      return { keyword: 'minimum' };
     if (rule.maximum !== undefined && value > rule.maximum)
-      return issue(path, 'maximum');
+      return { keyword: 'maximum' };
     if (rule.exclusiveMinimum !== undefined && value <= rule.exclusiveMinimum)
-      return issue(path, 'exclusiveMinimum');
+      return { keyword: 'exclusiveMinimum' };
     if (rule.exclusiveMaximum !== undefined && value >= rule.exclusiveMaximum)
-      return issue(path, 'exclusiveMaximum');
+      return { keyword: 'exclusiveMaximum' };
     if (rule.multipleOf && !divisible(value, rule.multipleOf))
-      return issue(path, 'multipleOf');
+      return { keyword: 'multipleOf' };
   } else if (typeof value === 'string') {
     if (rule.minLength !== undefined || rule.maxLength !== undefined) {
       let length = 0;
@@ -565,32 +647,46 @@ function begin(
         if ((value.codePointAt(i) ?? 0) > 0xffff) i++;
       }
       if (rule.minLength !== undefined && length < rule.minLength)
-        return issue(path, 'minLength');
+        return { keyword: 'minLength' };
       if (rule.maxLength !== undefined && length > rule.maxLength)
-        return issue(path, 'maxLength');
+        return { keyword: 'maxLength' };
     }
     if (rule.pattern && !rule.pattern.test(value))
-      return issue(path, 'pattern');
-    if (rule.format && !rule.format(value)) return issue(path, 'format');
+      return { keyword: 'pattern' };
+    if (rule.format && !rule.format(value)) return { keyword: 'format' };
   } else if (array(value)) {
     if (rule.minItems !== undefined && value.length < rule.minItems)
-      return issue(path, 'minItems');
+      return { keyword: 'minItems' };
     if (rule.maxItems !== undefined && value.length > rule.maxItems)
-      return issue(path, 'maxItems');
+      return { keyword: 'maxItems' };
   } else if (value !== null && typeof value === 'object') {
     if (rule.required?.some((key) => !Object.hasOwn(value, key)))
-      return issue(path, 'required');
+      return { keyword: 'required' };
     members = Object.entries(value);
   }
   if (
-    !container &&
+    !members &&
+    !(array(value) && (rule.items || rule.prefixItems)) &&
     rule.same.length === 0 &&
     !rule.anyOf &&
     !rule.oneOf &&
     !rule.not
   )
     return null;
-  return new Check(rule, value, path, members);
+  return new Check(rule, value, members);
+}
+
+function evaluate(
+  rule: Rule,
+  value: JsonValue,
+  context: Validation,
+): Outcome | Check {
+  context.work++;
+  const cached = context.reuse(rule, value);
+  if (cached !== undefined) return cached;
+  const result = begin(rule, value);
+  if (!(result instanceof Check)) context.remember(rule, value, result);
+  return result;
 }
 
 // Consumes the outcome of the subschema check that `check` last started, then
@@ -599,22 +695,26 @@ function begin(
 // final outcome of `check`: an issue, or null when the value passes.
 function advance(
   check: Check,
-  outcome: SchemaIssue | null,
-  context: Validation | undefined,
-): SchemaIssue | Check | null {
-  const { rule, value, path } = check;
+  outcome: Outcome,
+  context: Validation,
+): Outcome | Check {
+  const { rule, value } = check;
   let result = outcome;
   for (;;) {
     if (check.waiting) {
       check.waiting = false;
       if (check.stage === memberStage) {
-        const child = check.child;
         if (result) {
+          const { child, childKey } = check;
+          let { keyword } = result;
           if (child?.rejected && child === rule.items && !check.members)
-            return issue(check.childPath, 'items');
+            keyword = 'items';
           if (child?.rejected && child === rule.additional && check.members)
-            return issue(check.childPath, 'additionalProperties');
-          return result;
+            keyword = 'additionalProperties';
+          return {
+            keyword,
+            location: { key: childKey, next: result.location },
+          };
         }
       } else if (check.stage === conjunctStage) {
         if (result) return result;
@@ -626,33 +726,38 @@ function advance(
       } else if (check.stage === oneOfStage) {
         if (!result) check.matched++;
       } else {
-        if (!result) return issue(path, 'not');
+        if (!result) return { keyword: 'not' };
         check.stage = doneStage;
       }
     }
 
     let next: Rule | undefined;
     let nextValue = value;
-    let nextPath = path;
     if (check.stage === memberStage) {
       const index = check.index++;
+      let key: string | number = index;
       if (check.members) {
         const member = check.members[index];
         if (member) {
-          const [key, entry] = member;
-          next = propertyRule(rule, key);
+          const [property, entry] = member;
+          next = propertyRule(rule, property);
           nextValue = entry;
-          nextPath = path + segment(key);
+          key = property;
         } else check.stage = conjunctStage;
-      } else if (array(value) && index < value.length) {
+      } else if (
+        array(value) &&
+        (rule.items || rule.prefixItems) &&
+        index < value.length
+      ) {
         next = itemRule(rule, index);
         nextValue = value[index] as JsonValue;
-        nextPath = path + '/' + String(index);
       } else check.stage = conjunctStage;
       if (check.stage !== memberStage) check.index = 0;
-      else if (!next) continue;
-      check.child = next;
-      check.childPath = nextPath;
+      else {
+        if (!next) continue;
+        check.child = next;
+        check.childKey = key;
+      }
     }
     if (check.stage === conjunctStage) {
       next = rule.same[check.index++];
@@ -664,7 +769,7 @@ function advance(
     if (check.stage === anyOfStage) {
       if (rule.anyOf) {
         next = rule.anyOf[check.index++];
-        if (!next) return issue(path, 'anyOf');
+        if (!next) return { keyword: 'anyOf' };
       } else {
         check.stage = oneOfStage;
         check.index = 0;
@@ -674,7 +779,7 @@ function advance(
       if (rule.oneOf) {
         next = rule.oneOf[check.index++];
         if (!next) {
-          if (check.matched !== 1) return issue(path, 'oneOf');
+          if (check.matched !== 1) return { keyword: 'oneOf' };
           check.stage = notStage;
         }
       } else check.stage = notStage;
@@ -683,33 +788,21 @@ function advance(
       next = rule.not;
       if (!next) check.stage = doneStage;
     }
-    if (check.stage === doneStage) {
-      if (context && value !== null && typeof value === 'object') {
-        let valid = context.valid.get(value);
-        if (!valid) context.valid.set(value, (valid = new WeakSet()));
-        valid.add(rule);
-      }
-      return null;
-    }
+    if (check.stage === doneStage) return null;
     if (!next) continue;
 
     check.waiting = true;
-    const started = begin(next, nextValue, nextPath, context);
+    const started = evaluate(next, nextValue, context);
     if (started instanceof Check) return started;
     result = started;
   }
 }
 
-export function validateRule(
-  rule: Rule,
-  value: JsonValue,
-  path: string,
-  context?: Validation,
-): SchemaIssue | undefined {
-  const first = begin(rule, value, path, context);
-  if (!(first instanceof Check)) return first ?? undefined;
+function validate(rule: Rule, value: JsonValue, context: Validation): Outcome {
+  const first = evaluate(rule, value, context);
+  if (!(first instanceof Check)) return first;
   const stack = [first];
-  let outcome: SchemaIssue | null = null;
+  let outcome: Outcome = null;
   for (let check = stack.at(-1); check; check = stack.at(-1)) {
     const next = advance(check, outcome, context);
     if (next instanceof Check) {
@@ -717,8 +810,30 @@ export function validateRule(
       outcome = null;
     } else {
       stack.pop();
+      context.remember(check.rule, check.value, next);
       outcome = next;
     }
   }
-  return outcome ?? undefined;
+  return outcome;
+}
+
+export function validateRule(
+  rule: Rule,
+  value: JsonValue,
+  path: string,
+  context = new Validation(),
+): SchemaIssue | undefined {
+  const outcome = validate(rule, value, context);
+  if (!outcome) return undefined;
+  if (!outcome.location) return issue(path, outcome.keyword);
+  const parts = [path];
+  for (
+    let location: Location | undefined = outcome.location;
+    location;
+    location = location.next
+  ) {
+    const { key } = location;
+    parts.push(typeof key === 'number' ? '/' + String(key) : segment(key));
+  }
+  return issue(parts.join(''), outcome.keyword);
 }

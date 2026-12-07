@@ -356,6 +356,7 @@ class JsonParser {
       }
 
       const frame = this.stack.at(-1);
+      const concatRoot = !frame && this.framing === 'concatenated';
       const comment =
         char === '#' ||
         (char === '/' &&
@@ -367,13 +368,12 @@ class JsonParser {
         if (
           comment ||
           whitespace(char) ||
-          char === ',' ||
-          char === ']' ||
-          char === '}' ||
-          (frame !== undefined && structural) ||
-          (this.framing === 'concatenated' &&
-            frame === undefined &&
-            (nonDigitValueStarts.has(char) || structural))
+          (frame !== undefined &&
+            (structural || char === ',' || char === ']' || char === '}')) ||
+          (concatRoot &&
+            (nonDigitValueStarts.has(char) ||
+              structural ||
+              literalValues.has(wordAt(text, index) ?? '')))
         ) {
           this.finishNumber(token);
           this.commitConcatenated();
@@ -392,7 +392,6 @@ class JsonParser {
         continue;
       }
 
-      const concatRoot = !frame && this.framing === 'concatenated';
       const word = concatRoot
         ? (strictWordAt(text, index) ?? wordAt(text, index))
         : wordAt(text, index);

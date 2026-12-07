@@ -386,6 +386,7 @@ it('emits the grammar milestones and pointer changes for every split', () => {
         expect(events).toEqual(expected);
       }
     }),
+    { numRuns: 100, seed: 0x4a534f4e },
   );
 });
 
@@ -418,7 +419,7 @@ it('matches JSON.parse on valid JSON at arbitrary text and byte partitions', () 
         }
       },
     ),
-    { numRuns: 300 },
+    { numRuns: 300, seed: 0x4a534f4e },
   );
 });
 
@@ -435,7 +436,7 @@ it('only reports parse errors on arbitrary raw bytes', () => {
       }
       expect(parse(data)).toStrictEqual(expected);
     }),
-    { numRuns: 500 },
+    { numRuns: 500, seed: 0x4a534f4e },
   );
 });
 
@@ -569,7 +570,7 @@ it('matches an independent tree event walk with one or arbitrarily many chunks',
         }
       },
     ),
-    { numRuns: 150 },
+    { numRuns: 150, seed: 0x4a534f4e },
   );
 });
 
@@ -629,6 +630,6 @@ it('emits patch operations that an RFC 6902 applier can replay into the final va
         expect(document).toStrictEqual(JSON.parse(source));
       },
     ),
-    { numRuns: 200 },
+    { numRuns: 200, seed: 0x4a534f4e },
   );
 });
