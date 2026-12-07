@@ -15,8 +15,15 @@ The baseline passed 1,492 tests. This round compared [SPEC.md](../SPEC.md) with 
 | C07 | Medium   | [Schema equality](../src/schema-rules.ts)       | Compiling or comparing deeply nested `const` and `enum` values could exhaust the call stack.                            | Copy and compare JSON values iteratively, preserve own keys, and reject cycles during copying.                                                 | Matching and mismatching 16,000-level data, plus a cyclic constant                                           |
 | C08 | Medium   | [Finite-number checks](../src/schema-rules.ts)  | Standalone validation traversed a shared acyclic subtree once for every route to it.                                    | Check each visited container once and retain the path of the first invalid number.                                                             | Bounded object-visit count with shared data and rejection of nested infinity                                 |
 | C09 | Low      | Property suites                                 | Fast-check drew different inputs on each run and some properties relied on its default run count.                       | Pin the seed and retain the existing run counts, including the 100-run defaults.                                                               | Parser, framing, repair, and schema properties replay the same generated cases across both Node.js versions. |
+| C10 | Medium   | [Schema validation](../src/schema-rules.ts)     | Reusing a branch failure at a new location could slice an absolute pointer whose length grew with depth.                | Cache relative locations and render a pointer and message when returning an issue.                                                             | A 128-level shared instance bounds the total length of pointer strings passed to slicing.                    |
 
-The regression tests for C01–C08 are in [tests/audit.test.ts](../tests/audit.test.ts).
+The regression tests for C01–C08 and C10 are in [tests/audit.test.ts](../tests/audit.test.ts).
+
+## CI follow-up
+
+The original 100,000-level applicator test ran six validations within Vitest's default five-second timeout. It timed out under coverage on both Node.js versions on macOS and Windows. The test now runs separate `anyOf`, `oneOf`, and `not` cases with a 60-second hang guard for each. Each case still checks an accepted and a rejected value at the original depth. The C10 regression uses a count of pointer units and has no elapsed-time assertion. [Deep validation tests](../tests/schema.test.ts)
+
+The follow-up passed all 1,506 tests on Windows x64 with Node.js 22.23.5 and 24.23.0. Build, lint, type checking, the runtime smoke test, publint, and attw also passed on both versions. The macOS and Ubuntu jobs still need a GitHub Actions run.
 
 ## Local verification
 

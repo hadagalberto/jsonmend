@@ -231,6 +231,52 @@ it('keeps the correct pointer when a standalone instance is shared', () => {
   });
 });
 
+it('reuses nested failures without slicing growing absolute pointers', () => {
+  // Draft 2020-12 core §§8.2.3.1, 10.2.1.2 and 10.3.1: the array
+  // branches check the same nested instance at two different indices.
+  // They can both reach the same integer leaf, or both fail on a string.
+  // https://json-schema.org/draft/2020-12/json-schema-core#section-10.3.1
+  const child = { $ref: '#' };
+  const schema = compileSchema({
+    anyOf: [
+      { type: 'integer' },
+      { type: 'array', items: child },
+      { type: 'array', prefixItems: [true, child] },
+    ],
+  });
+  const depth = 128;
+  function nest(leaf: JsonValue): JsonValue {
+    let value = leaf;
+    for (let i = 0; i < depth; i++) value = [value, value];
+    return value;
+  }
+  expect(schema.validate(nest(7)).valid).toBe(true);
+
+  const value = nest('wrong');
+  const slice = vi.spyOn(String.prototype, 'slice');
+  let slicedUnits = 0;
+  try {
+    const result = schema.validate(value);
+    for (const receiver of slice.mock.contexts) {
+      const pointer = String(receiver);
+      if (pointer.startsWith('/0')) slicedUnits += pointer.length;
+    }
+    expect(result).toEqual({
+      valid: false,
+      issue: {
+        path: '',
+        keyword: 'anyOf',
+        message: 'Value violates anyOf at <root>',
+      },
+    });
+  } finally {
+    slice.mockRestore();
+  }
+  // There are only two one-digit segments per level. Rebasing the failure at
+  // each sibling should require at most linear pointer work in this graph.
+  expect(slicedUnits).toBeLessThanOrEqual(4 * depth);
+});
+
 it('checks shared acyclic data once for non-finite numbers', () => {
   // RFC 8259 §6 excludes Infinity even when a subtree is reused. A shared
   // acyclic object has the same number values at each of its references.
