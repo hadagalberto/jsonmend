@@ -89,26 +89,53 @@ function copyJson(
   fail: (message: string) => never,
   active: Set<object>,
 ): JsonValue {
-  if (
-    value === null ||
-    typeof value === 'string' ||
-    typeof value === 'boolean' ||
-    (typeof value === 'number' && Number.isFinite(value))
-  )
-    return value;
-  if (!isArray(value) && !record(value)) return fail('Expected JSON data');
-  if (active.has(value)) return fail('Cyclic JSON data');
-  active.add(value);
-  const copy = isArray(value)
-    ? Array.from(value, (entry) => copyJson(entry, fail, active))
-    : Object.fromEntries(
-        Object.entries(value).map(([key, entry]) => [
-          key,
-          copyJson(entry, fail, active),
-        ]),
-      );
-  active.delete(value);
-  return copy;
+  const copied = new WeakMap<object, JsonValue>();
+  const stack: {
+    source: object;
+    target: JsonValue[] | Record<string, JsonValue>;
+    entries: Iterator<readonly [number | string, unknown], unknown>;
+  }[] = [];
+
+  function visit(entry: unknown): JsonValue {
+    if (
+      entry === null ||
+      typeof entry === 'string' ||
+      typeof entry === 'boolean' ||
+      (typeof entry === 'number' && Number.isFinite(entry))
+    )
+      return entry;
+    if (!isArray(entry) && !record(entry)) return fail('Expected JSON data');
+    if (active.has(entry)) return fail('Cyclic JSON data');
+    const known = copied.get(entry);
+    if (known !== undefined) return known;
+
+    const array = isArray(entry);
+    const target: JsonValue[] | Record<string, JsonValue> = array ? [] : {};
+    const entries = array ? entry.entries() : Object.entries(entry).values();
+    active.add(entry);
+    copied.set(entry, target);
+    stack.push({ source: entry, target, entries });
+    return target;
+  }
+
+  const root = visit(value);
+  for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
+    const member = frame.entries.next();
+    if (member.done) {
+      active.delete(frame.source);
+      stack.pop();
+      continue;
+    }
+    const [key, entry] = member.value;
+    const child = visit(entry);
+    if (Array.isArray(frame.target)) frame.target.push(child);
+    else
+      Object.defineProperty(frame.target, key, {
+        value: child,
+        enumerable: true,
+      });
+  }
+  return root;
 }
 
 interface Decimal<Digits = string> {
@@ -369,23 +396,34 @@ export function buildRules(source: unknown): Rule {
   const checked = new Set<Rule>();
   const checking = new Set<Rule>();
   const paths = new Map(Array.from(nodes, ([path, rule]) => [rule, path]));
-  function check(node: Rule, from: Rule): void {
-    if (checked.has(node)) return;
-    if (checking.has(node))
-      throw new SchemaDefinitionError(
-        paths.get(from) ?? '',
-        '$ref',
-        'Reference cycle at the same instance location',
-      );
-    checking.add(node);
-    for (const child of node.same) check(child, node);
-    for (const child of node.anyOf ?? []) check(child, node);
-    for (const child of node.oneOf ?? []) check(child, node);
-    if (node.not) check(node.not, node);
-    checking.delete(node);
-    checked.add(node);
+  for (const entry of nodes.values()) {
+    if (checked.has(entry)) continue;
+    const pending = [{ node: entry, from: entry, exit: false }];
+    for (let step = pending.pop(); step; step = pending.pop()) {
+      const { node, from, exit } = step;
+      if (exit) {
+        checking.delete(node);
+        checked.add(node);
+        continue;
+      }
+      if (checked.has(node)) continue;
+      if (checking.has(node))
+        throw new SchemaDefinitionError(
+          paths.get(from) ?? '',
+          '$ref',
+          'Reference cycle at the same instance location',
+        );
+      checking.add(node);
+      pending.push({ node, from, exit: true });
+      if (node.not) pending.push({ node: node.not, from: node, exit: false });
+      for (const group of [node.oneOf, node.anyOf, node.same]) {
+        if (!group) continue;
+        for (let i = group.length - 1; i >= 0; i--) {
+          pending.push({ node: group[i] as Rule, from: node, exit: false });
+        }
+      }
+    }
   }
-  for (const node of nodes.values()) check(node, node);
   return root;
 }
 
@@ -401,34 +439,50 @@ function array(value: JsonValue): value is readonly JsonValue[] {
 }
 
 export function equal(left: JsonValue, right: JsonValue): boolean {
-  if (left === right) return true;
   if (
+    left === right ||
     left === null ||
     right === null ||
     typeof left !== 'object' ||
     typeof right !== 'object'
   )
-    return false;
-  if (array(left))
-    return (
-      array(right) &&
-      left.length === right.length &&
-      left.every((item, i) => {
-        const other = right[i];
-        return other !== undefined && equal(item, other);
-      })
-    );
-  if (array(right)) return false;
-  const entries = Object.entries(left);
-  return (
-    entries.length === Object.keys(right).length &&
-    entries.every(([key, entry]) => {
-      const other = right[key];
-      return (
-        Object.hasOwn(right, key) && other !== undefined && equal(entry, other)
-      );
-    })
-  );
+    return left === right;
+  const pairs: [JsonValue, JsonValue][] = [[left, right]];
+  const compared = new WeakMap<object, WeakSet<object>>();
+  for (let pair = pairs.pop(); pair; pair = pairs.pop()) {
+    const [expected, received] = pair;
+    if (expected === received) continue;
+    if (
+      expected === null ||
+      received === null ||
+      typeof expected !== 'object' ||
+      typeof received !== 'object'
+    )
+      return false;
+
+    let seen = compared.get(expected);
+    if (seen?.has(received)) continue;
+    if (!seen) compared.set(expected, (seen = new WeakSet()));
+    seen.add(received);
+    if (array(expected)) {
+      if (!array(received) || expected.length !== received.length) return false;
+      for (const [index, entry] of expected.entries()) {
+        const other = received[index];
+        if (other === undefined) return false;
+        pairs.push([entry, other]);
+      }
+    } else {
+      if (array(received)) return false;
+      const entries = Object.entries(expected);
+      if (entries.length !== Object.keys(received).length) return false;
+      for (const [key, entry] of entries) {
+        const other = received[key];
+        if (other === undefined || !Object.hasOwn(received, key)) return false;
+        pairs.push([entry, other]);
+      }
+    }
+  }
+  return true;
 }
 
 export function itemRule(rule: Rule, index: number): Rule | undefined {
@@ -454,6 +508,7 @@ export function checkNumbers(
   // An explicit stack, so the depth checked is not bounded by the call stack.
   // Members are pushed in reverse to visit them in document order.
   const pending: (readonly [JsonValue, string])[] = [[value, path]];
+  const seen = new WeakSet();
   for (let next = pending.pop(); next; next = pending.pop()) {
     const [current, at] = next;
     if (
@@ -462,6 +517,8 @@ export function checkNumbers(
     )
       return issue(at, 'number');
     if (current !== null && typeof current === 'object') {
+      if (seen.has(current)) continue;
+      seen.add(current);
       const members = Object.entries<JsonValue>(current);
       for (let i = members.length - 1; i >= 0; i--) {
         const [key, entry] = members[i] as [string, JsonValue];
@@ -472,12 +529,58 @@ export function checkNumbers(
   return undefined;
 }
 
-// Streaming checks validate deeply frozen parser values. A record of valid
-// (rule, container) pairs lets an enclosing container reuse its children's
-// results instead of revalidating each subtree at every enclosing close.
-export interface Validation {
-  work: number;
-  readonly valid: WeakMap<object, WeakSet<Rule>>;
+type Outcome = SchemaIssue | null;
+type CachedOutcome = {
+  readonly at: string;
+  readonly path: string;
+  readonly keyword: string;
+} | null;
+
+// Applicators and references can reach the same rule and instance more than
+// once. Cache both verdicts for containers, including frozen values checked
+// on earlier streaming boundaries. Keep only the most recent scalar so a
+// long stream of distinct scalar values does not fill a separate cache.
+export class Validation {
+  work = 0;
+  private readonly containers = new WeakMap<
+    Rule,
+    WeakMap<object, CachedOutcome>
+  >();
+  private readonly scalars = new Map<Rule, CachedOutcome>();
+  private scalar: JsonValue | undefined;
+
+  reuse(rule: Rule, value: JsonValue, path: string): Outcome | undefined {
+    const saved =
+      value !== null && typeof value === 'object'
+        ? this.containers.get(rule)?.get(value)
+        : value === this.scalar
+          ? this.scalars.get(rule)
+          : undefined;
+    if (!saved) return saved;
+    return issue(
+      saved.at === path ? saved.path : path + saved.path.slice(saved.at.length),
+      saved.keyword,
+    );
+  }
+
+  remember(rule: Rule, value: JsonValue, path: string, problem: Outcome): void {
+    const cached = problem && {
+      at: path,
+      path: problem.path,
+      keyword: problem.keyword,
+    };
+    if (value !== null && typeof value === 'object') {
+      let instances = this.containers.get(rule);
+      if (!instances) this.containers.set(rule, (instances = new WeakMap()));
+      instances.set(value, cached);
+    } else {
+      if (this.scalar !== value) {
+        this.scalar = value;
+        this.scalars.clear();
+      }
+      this.scalars.set(rule, cached);
+    }
+  }
 }
 
 // Validation keeps its own stack of pending (rule, value) checks instead of
@@ -516,14 +619,9 @@ function begin(
   rule: Rule,
   value: JsonValue,
   path: string,
-  context: Validation | undefined,
 ): SchemaIssue | Check | null {
   const container =
     value !== null && typeof value === 'object' ? value : undefined;
-  if (context) {
-    context.work++;
-    if (container && context.valid.get(container)?.has(rule)) return null;
-  }
   if (rule.rejected) return issue(path, 'false');
   const valueKind = kind(value);
   if (
@@ -593,15 +691,29 @@ function begin(
   return new Check(rule, value, path, members);
 }
 
+function evaluate(
+  rule: Rule,
+  value: JsonValue,
+  path: string,
+  context: Validation,
+): Outcome | Check {
+  context.work++;
+  const cached = context.reuse(rule, value, path);
+  if (cached !== undefined) return cached;
+  const result = begin(rule, value, path);
+  if (!(result instanceof Check)) context.remember(rule, value, path, result);
+  return result;
+}
+
 // Consumes the outcome of the subschema check that `check` last started, then
 // starts its next one. Subschema checks that finish without work of their own
 // are consumed in the same loop. Returns a new Check to run first, or the
 // final outcome of `check`: an issue, or null when the value passes.
 function advance(
   check: Check,
-  outcome: SchemaIssue | null,
-  context: Validation | undefined,
-): SchemaIssue | Check | null {
+  outcome: Outcome,
+  context: Validation,
+): Outcome | Check {
   const { rule, value, path } = check;
   let result = outcome;
   for (;;) {
@@ -683,18 +795,11 @@ function advance(
       next = rule.not;
       if (!next) check.stage = doneStage;
     }
-    if (check.stage === doneStage) {
-      if (context && value !== null && typeof value === 'object') {
-        let valid = context.valid.get(value);
-        if (!valid) context.valid.set(value, (valid = new WeakSet()));
-        valid.add(rule);
-      }
-      return null;
-    }
+    if (check.stage === doneStage) return null;
     if (!next) continue;
 
     check.waiting = true;
-    const started = begin(next, nextValue, nextPath, context);
+    const started = evaluate(next, nextValue, nextPath, context);
     if (started instanceof Check) return started;
     result = started;
   }
@@ -704,12 +809,12 @@ export function validateRule(
   rule: Rule,
   value: JsonValue,
   path: string,
-  context?: Validation,
+  context = new Validation(),
 ): SchemaIssue | undefined {
-  const first = begin(rule, value, path, context);
+  const first = evaluate(rule, value, path, context);
   if (!(first instanceof Check)) return first ?? undefined;
   const stack = [first];
-  let outcome: SchemaIssue | null = null;
+  let outcome: Outcome = null;
   for (let check = stack.at(-1); check; check = stack.at(-1)) {
     const next = advance(check, outcome, context);
     if (next instanceof Check) {
@@ -717,6 +822,7 @@ export function validateRule(
       outcome = null;
     } else {
       stack.pop();
+      context.remember(check.rule, check.value, check.path, next);
       outcome = next;
     }
   }

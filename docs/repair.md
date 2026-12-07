@@ -34,6 +34,8 @@ Single-value framing is the default. Use `framing: 'concatenated'` or `framing: 
 
 Single and concatenated repair select the payload at `end()` so the first eligible Markdown fence can take precedence over earlier prose. They buffer the decoded source up to `maxTotalSize`. NDJSON repair buffers one physical line at a time and parses it as soon as its LF arrives. In both cases, input size and UTF-8 are checked during `write()`. Key, value and optional partial events use the same shapes as the strict parser. The `diagnostic` event carries each edit in `event.diagnostic`. A later parse failure can follow earlier diagnostics or completed framed records. Repeated calls to `end()` after success return the same result. Memory use includes the buffered source, the retained values, and one diagnostic per edit.
 
+Fence lines can end in LF, CRLF, or CR. In concatenated repair, whitespace, EOF, comments and an adjacent value can end a top-level number. An adjacent non-JSON literal must have an exact recognized spelling and follows the selected literal policy. Commas and closing brackets or braces can delimit a number only inside a container.
+
 The [strict parser limits and number modes](strict-json.md) also apply to repaired input. The size limit includes discarded text, and string limits apply to decoded keys and values. Number grammar and exact number modes remain available. Byte chunks must contain valid UTF-8. The parser uses ordinary own data properties for repaired keys such as `__proto__`.
 
 ## Edits and ambiguities

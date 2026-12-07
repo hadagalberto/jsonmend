@@ -327,6 +327,7 @@ describe('streaming schema checks', () => {
         for (const unit of json) parser.write(unit);
         expect(parser.end()).toEqual([{ x: count }]);
       }),
+      { numRuns: 100, seed: 0x4a534f4e },
     );
   });
 
@@ -399,7 +400,7 @@ describe('streaming schema checks', () => {
           expect(parser.end()).toEqual(JSON.parse(text));
         }
       }),
-      { numRuns: 250 },
+      { numRuns: 250, seed: 0x4a534f4e },
     );
   });
 });
@@ -949,7 +950,7 @@ describe('prefix validity for generated schemas', () => {
           }
         },
       ),
-      { numRuns: 400 },
+      { numRuns: 400, seed: 0x4a534f4e },
     );
   });
 });

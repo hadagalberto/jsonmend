@@ -242,9 +242,6 @@ it.each(Object.keys(shapes))(
       // The number shape is a single token whose native conversion cost is
       // excluded from the bound when maxNumberLength is raised (SPEC.md).
       if (shape === 'number' && mode !== 'strict') continue;
-      // Schema validation recurses per nesting level (docs/schemas.md, known
-      // limitations). tests/schema.test.ts bounds its work up to depth 256.
-      if (shape === 'deep' && mode === 'schema') continue;
       const perUnit = [1024, 4096, 16384].map((n) => {
         const text = build(n);
         let total = 0;

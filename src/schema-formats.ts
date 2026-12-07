@@ -84,6 +84,8 @@ function ipv4(text: string): boolean {
 }
 
 function ipv6(text: string): boolean {
+  // At most six four-digit fields, six colons and a dotted IPv4 address.
+  if (text.length > 45) return false;
   if (text.includes('.')) {
     const end = text.lastIndexOf(':');
     if (!ipv4(text.slice(end + 1))) return false;
@@ -123,20 +125,34 @@ function email(text: string): boolean {
 // normalizing it, or applying the special rules of the WHATWG URL parser.
 const authorityPattern =
   /^(?:((?:[a-z\d._~!$&'()*+,;=:%-])*)@)?(\[[^\]]*\]|[a-z\d._~!$&'()*+,;=%-]*)(?::\d*)?(?![\s\S])/i;
-const hierarchy =
-  /^[a-z][a-z\d+.-]*:(?:\/\/([^/?#]*))?([a-z\d._~!$&'()*+,;=:@%/-]*)(?:\?[a-z\d._~!$&'()*+,;=:@%/?-]*)?(?:#[a-z\d._~!$&'()*+,;=:@%/?-]*)?(?![\s\S])/i;
+const schemePattern = /^[a-z][a-z\d+.-]*:/i;
+const authorityPrefix = /^\/\/([^/?#]*)/;
+const remainderPattern =
+  /^[a-z\d._~!$&'()*+,;=:@%/-]*(?:\?[a-z\d._~!$&'()*+,;=:@%/?-]*)?(?:#[a-z\d._~!$&'()*+,;=:@%/?-]*)?(?![\s\S])/i;
+
 function uri(text: string): boolean {
-  const match = hierarchy.exec(text);
-  if (!match || /%(?![\da-f]{2})/i.test(text)) return false;
-  const authority = match[1];
-  if (authority === undefined) return true;
-  const host = authorityPattern.exec(authority)?.[2];
-  if (host === undefined) return false;
-  if (!host.startsWith('[')) return true;
-  const literal = host.slice(1, -1);
+  const scheme = schemePattern.exec(text);
+  if (!scheme) return false;
+  const hierarchy = text.slice(scheme[0].length);
+  // Select the authority boundary once. The authority and path character
+  // sets overlap, so a single optional capture can backtrack over every
+  // split when a later character is invalid.
+  const authority = authorityPrefix.exec(hierarchy);
+  if (authority) {
+    const host = authorityPattern.exec(authority[1] ?? '')?.[2];
+    if (host === undefined) return false;
+    if (host.startsWith('[')) {
+      const literal = host.slice(1, -1);
+      if (
+        !ipv6(literal) &&
+        !/^v[\da-f]+\.[a-z\d._~!$&'()*+,;=:-]+(?![\s\S])/i.test(literal)
+      )
+        return false;
+    }
+  }
   return (
-    ipv6(literal) ||
-    /^v[\da-f]+\.[a-z\d._~!$&'()*+,;=:-]+(?![\s\S])/i.test(literal)
+    remainderPattern.test(hierarchy.slice(authority?.[0].length ?? 0)) &&
+    !/%(?![\da-f]{2})/i.test(text)
   );
 }
 

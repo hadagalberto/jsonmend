@@ -8,11 +8,11 @@ Throughput is input megabytes divided by elapsed seconds, based on the median of
 
 | Case                                                            |   MB/s |
 | --------------------------------------------------------------- | -----: |
-| `JSON.parse`, complete strict document                          | 465.22 |
-| jsonmend, strict stream                                         |  22.86 |
-| jsonmend, repair stream                                         |  10.71 |
-| `jsonrepair` followed by `JSON.parse`, complete repair document |  20.48 |
-| jsonmend, strict stream with snapshot values read               |   4.05 |
-| `partial-json`, strict prefixes                                 |   1.95 |
+| `JSON.parse`, complete strict document                          | 516.12 |
+| jsonmend, strict stream                                         |  23.40 |
+| jsonmend, repair stream                                         |  11.28 |
+| `jsonrepair` followed by `JSON.parse`, complete repair document |  21.49 |
+| jsonmend, strict stream with snapshot values read               |   4.30 |
+| `partial-json`, strict prefixes                                 |   1.86 |
 
-The core ESM entry point measured **7,694 bytes gzipped**. The CI build sums the gzip sizes of the entry point and each unique imported chunk and fails above **8,192 bytes**. The schema and tool-call adapters are optional entry points.
+The core ESM entry point measured **7,727 bytes gzipped**. The CI build sums the gzip sizes of the entry point and each unique imported chunk and fails above **8,192 bytes**. The schema and tool-call adapters are optional entry points.
