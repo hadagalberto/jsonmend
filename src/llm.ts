@@ -67,7 +67,7 @@ interface Delta {
   readonly identity: ToolCallIdentity;
   readonly text?: string | undefined;
   readonly fallback?: boolean;
-  readonly emptyInput?: boolean;
+  readonly startInput?: string | undefined;
 }
 
 function* chat(chunk: Fields): Iterable<Delta> {
@@ -147,6 +147,16 @@ function identity(
   };
 }
 
+// A start input that cannot be serialized (for example a cyclic object) is
+// treated like a missing one, so the call reports an incomplete stream.
+function serialize(input: Fields): string | undefined {
+  try {
+    return JSON.stringify(input);
+  } catch {
+    return undefined;
+  }
+}
+
 function* anthropic(event: Fields): Iterable<Delta> {
   const blockIndex = index(event.index);
   if (blockIndex === undefined) return;
@@ -160,7 +170,7 @@ function* anthropic(event: Fields): Iterable<Delta> {
       yield {
         key,
         identity: { index: blockIndex, ...identity(block.id, block.name) },
-        emptyInput: input !== undefined && Object.keys(input).length === 0,
+        startInput: input === undefined ? undefined : serialize(input),
       };
       break;
     }
@@ -183,7 +193,7 @@ class Call {
   private snapshot: PartialSnapshot | undefined;
   private error: JsonParseError | undefined;
   private hasText = false;
-  private emptyInput = false;
+  private startInput: string | undefined;
   identity: ToolCallIdentity;
 
   constructor(identity: ToolCallIdentity, options: ToolCallOptions) {
@@ -202,13 +212,14 @@ class Call {
 
   write(delta: Delta): ToolCallPartial | undefined {
     this.identity = { ...this.identity, ...delta.identity };
-    if (delta.emptyInput) this.emptyInput = true;
+    if (delta.startInput !== undefined) this.startInput = delta.startInput;
     if (delta.fallback && this.hasText) return undefined;
     return this.append(delta.text);
   }
 
   stop(): ToolCallPartial | undefined {
-    if (this.emptyInput && !this.hasText) return this.append('{}');
+    if (this.startInput !== undefined && !this.hasText)
+      return this.append(this.startInput);
     return undefined;
   }
 
