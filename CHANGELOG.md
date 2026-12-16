@@ -12,3 +12,4 @@
 - Fixed patch events that shared one frozen empty container, which an RFC 6902 applier could not extend.
 - Made streaming schema prefix checks independent of nesting depth and counted their work in `parser.operations`.
 - Made schema validation, coercion, and number checks iterative, so deeply nested values no longer overflow the call stack.
+- Resolved a stopped Anthropic tool block without argument text to its start input, not only to an empty object, matching the official SDK.

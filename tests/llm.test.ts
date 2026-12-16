@@ -195,6 +195,51 @@ it('reports an interrupted Anthropic tool start with no input as incomplete', ()
   ]);
 });
 
+it('resolves a stopped Anthropic block without argument text to its start input', () => {
+  // The official TypeScript SDK (anthropic-sdk-typescript, src/lib/MessageStream.ts)
+  // copies content_block_start into its message snapshot and replaces the
+  // input only when input_json_delta text arrives, so a block that streams no
+  // argument text keeps the input object it started with.
+  const accumulator = createToolCallAccumulator('anthropic');
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  for (const [index, input] of [
+    [0, { query: 'amber', limit: 2 }],
+    [1, cyclic],
+  ] as const) {
+    accumulator.write({
+      type: 'content_block_start',
+      index,
+      content_block: { type: 'tool_use', id: 'tool-' + String(index), input },
+    });
+  }
+  const stopped = accumulator.write({ type: 'content_block_stop', index: 0 });
+  expect(stopped).toEqual([
+    {
+      index: 0,
+      id: 'tool-0',
+      snapshot: {
+        value: { query: 'amber', limit: 2 },
+        completed: ['', '/query', '/limit'],
+        inProgress: [],
+      },
+    },
+  ]);
+  // JSON.stringify throws a TypeError for a cyclic structure (ECMA-262
+  // SerializeJSONObject), so that input is unusable and the call stays empty.
+  expect(accumulator.write({ type: 'content_block_stop', index: 1 })).toEqual(
+    [],
+  );
+  expect(accumulator.end()).toEqual([
+    { index: 0, id: 'tool-0', value: { query: 'amber', limit: 2 } },
+    {
+      index: 1,
+      id: 'tool-1',
+      error: expect.objectContaining({ code: 'SYNTAX', offset: 0 }) as unknown,
+    },
+  ]);
+});
+
 it('ignores unrelated events and unsupported Chat custom tools', () => {
   const accumulator = createToolCallAccumulator('openai-chat');
   for (const event of [
