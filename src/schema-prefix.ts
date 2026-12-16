@@ -4,9 +4,10 @@ import {
   kind,
   propertyRule,
   segment,
+  Validation,
   validateRule,
 } from './schema-rules.js';
-import type { Kind, Rule, SchemaIssue, Validation } from './schema-rules.js';
+import type { Kind, Rule, SchemaIssue } from './schema-rules.js';
 import type { JsonValue } from './types.js';
 
 interface Matches {
@@ -84,7 +85,7 @@ function link(map: Map<Rule, Rule[]>, key: Rule, value: Rule): void {
 export class SchemaPrefix {
   private readonly frames: Frame[] = [];
   private string: StringPrefix | undefined;
-  private readonly context: Validation = { work: 0, valid: new WeakMap() };
+  private readonly context = new Validation();
 
   constructor(
     private readonly root: Rule,

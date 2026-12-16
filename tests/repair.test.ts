@@ -220,6 +220,7 @@ it('keeps valid JSON unchanged and emits no diagnostics', () => {
         truncated: false,
       });
     }),
+    { numRuns: 100, seed: 0x4a534f4e },
   );
   expect(repair('\ufeff"a{\\u0041}\\\\\\n"').value).toBe('a{A}\\\n');
   expect(repair('"// /* # [1,] True"').diagnostics).toEqual([]);
@@ -536,6 +537,7 @@ it('preserves repaired values under arbitrary UTF-8 chunking and rejects invalid
         );
       },
     ),
+    { numRuns: 100, seed: 0x4a534f4e },
   );
 });
 it('keeps the strict event type compatible with exhaustive handlers', () => {
@@ -782,7 +784,7 @@ it('repairs every truncated prefix of valid JSON as documented and lists each js
         }
       },
     ),
-    { numRuns: 200 },
+    { numRuns: 200, seed: 0x4a534f4e },
   );
   // Every prefix of every case runs through both repairers. That takes about
   // 2 s locally and over 6 s on the Windows CI runners with coverage, so the

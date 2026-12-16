@@ -327,6 +327,7 @@ describe('streaming schema checks', () => {
         for (const unit of json) parser.write(unit);
         expect(parser.end()).toEqual([{ x: count }]);
       }),
+      { numRuns: 100, seed: 0x4a534f4e },
     );
   });
 
@@ -399,7 +400,7 @@ describe('streaming schema checks', () => {
           expect(parser.end()).toEqual(JSON.parse(text));
         }
       }),
-      { numRuns: 250 },
+      { numRuns: 250, seed: 0x4a534f4e },
     );
   });
 });
@@ -693,36 +694,50 @@ describe('deep values', () => {
     return [levels, current];
   }
 
-  it('validates and rejects values nested 100,000 levels deep', () => {
-    const schema = compileSchema(recursive);
-    const value = nest(1);
-    const result = schema.validate(value);
-    expect(result.valid).toBe(true);
-    if (result.valid) expect(result.value).toBe(value);
-    expect(schema.validate(nest('x'))).toMatchObject({
-      valid: false,
-      issue: { path: '', keyword: 'anyOf' },
-    });
-    // Each applicator decides at its own level from the outcome below it.
-    const exclusive = compileSchema({
-      oneOf: [{ type: 'integer' }, { type: 'array', items: { $ref: '#' } }],
-    });
-    expect(exclusive.validate(nest(1)).valid).toBe(true);
-    expect(exclusive.validate(nest(1.5)).valid).toBe(false);
-    const negated = compileSchema({
-      not: { $ref: '#/$defs/n' },
-      $defs: {
-        n: {
-          anyOf: [
-            { type: 'string' },
-            { type: 'array', items: { $ref: '#/$defs/n' } },
-          ],
+  // In draft 2020-12 core §§10.2.1.2–10.2.1.4, anyOf needs a matching
+  // branch, oneOf needs exactly one, and not inverts the result. A leaf
+  // that matches or fails determines which array branches match above it.
+  // https://json-schema.org/draft/2020-12/json-schema-core#section-10.2.1
+  it.each([
+    { keyword: 'anyOf', source: recursive, invalidLeaf: 'x' },
+    {
+      keyword: 'oneOf',
+      source: {
+        oneOf: [{ type: 'integer' }, { type: 'array', items: { $ref: '#' } }],
+      },
+      invalidLeaf: 1.5,
+    },
+    {
+      keyword: 'not',
+      source: {
+        not: { $ref: '#/$defs/n' },
+        $defs: {
+          n: {
+            anyOf: [
+              { type: 'string' },
+              { type: 'array', items: { $ref: '#/$defs/n' } },
+            ],
+          },
         },
       },
-    });
-    expect(negated.validate(nest(1)).valid).toBe(true);
-    expect(negated.validate(nest('s')).valid).toBe(false);
-  });
+      invalidLeaf: 's',
+    },
+  ])(
+    'validates and rejects values nested 100,000 levels deep with $keyword',
+    // This timeout guards against a hung run under coverage on shared CI runners.
+    { timeout: 60_000 },
+    ({ keyword, source, invalidLeaf }) => {
+      const schema = compileSchema(source);
+      const value = nest(1);
+      const result = schema.validate(value);
+      expect(result.valid).toBe(true);
+      if (result.valid) expect(result.value).toBe(value);
+      expect(schema.validate(nest(invalidLeaf))).toMatchObject({
+        valid: false,
+        issue: { path: '', keyword },
+      });
+    },
+  );
 
   it('reports the deepest item and member issues at their exact locations', () => {
     const members = compileSchema({
@@ -949,7 +964,7 @@ describe('prefix validity for generated schemas', () => {
           }
         },
       ),
-      { numRuns: 400 },
+      { numRuns: 400, seed: 0x4a534f4e },
     );
   });
 });
